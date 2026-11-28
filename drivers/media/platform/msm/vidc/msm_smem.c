@@ -249,6 +249,9 @@ static int ion_user_to_kernel(struct smem_client *client, int fd, u32 size,
 	if ((u32)mem->device_addr != iova) {
 		dprintk(VIDC_ERR, "iova(%pa) truncated to %#x",
 			&iova, (u32)mem->device_addr);
+		rc = -EOVERFLOW;
+		put_device_address(client, hndl, mem->flags,
+			&mem->mapping_info, buffer_type);
 		goto fail_device_address;
 	}
 	dprintk(VIDC_DBG,
@@ -383,6 +386,9 @@ static int alloc_ion_mem(struct smem_client *client, size_t size, u32 align,
 	if ((u32)mem->device_addr != iova) {
 		dprintk(VIDC_ERR, "iova(%pa) truncated to %#x",
 			&iova, (u32)mem->device_addr);
+		rc = -EOVERFLOW;
+		put_device_address(client, hndl, mem->flags,
+			&mem->mapping_info, buffer_type);
 		goto fail_device_address;
 	}
 	mem->size = size;
@@ -430,8 +436,10 @@ static void *ion_new_client(void)
 {
 	struct ion_client *client = NULL;
 	client = msm_ion_client_create("video_client");
-	if (!client)
+	if (IS_ERR_OR_NULL(client)) {
 		dprintk(VIDC_ERR, "Failed to create smem client\n");
+		return NULL;
+	}
 	return client;
 };
 
@@ -589,6 +597,8 @@ void *msm_smem_new_client(enum smem_type mtype,
 			client->clnt = clnt;
 			client->res = res;
 			client->session_type = stype;
+		} else {
+			ion_client_destroy(clnt);
 		}
 	} else {
 		dprintk(VIDC_ERR, "Failed to create new client: mtype = %d\n",

@@ -917,7 +917,8 @@ int mdss_samsung_parse_panel_table(struct device_node *np,
 
 	return 0;
 error:
-	kfree(table->cmd_idx);
+	kfree(table->bl_level);
+	table->bl_level = NULL;
 
 	return -ENOMEM;
 }

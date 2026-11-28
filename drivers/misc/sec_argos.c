@@ -171,7 +171,7 @@ static int argos_task_affinity_setup(struct task_struct *p, int dev_num,
 				     struct cpumask *affinity_cpu_mask,
 				     struct cpumask *default_cpu_mask)
 {
-	struct argos_task_affinity *this;
+	struct argos_task_affinity *this, *entry;
 	struct list_head *head;
 
 	if (!argos_pdata) {
@@ -196,6 +196,15 @@ static int argos_task_affinity_setup(struct task_struct *p, int dev_num,
 	this->default_cpu_mask = default_cpu_mask;
 
 	spin_lock(&argos_task_lock);
+	list_for_each_entry(entry, head, entry) {
+		if (entry->p == p &&
+		    entry->affinity_cpu_mask == affinity_cpu_mask &&
+		    entry->default_cpu_mask == default_cpu_mask) {
+			spin_unlock(&argos_task_lock);
+			kfree(this);
+			return 0;
+		}
+	}
 	list_add(&this->entry, head);
 	spin_unlock(&argos_task_lock);
 
@@ -218,7 +227,7 @@ static int argos_irq_affinity_setup(unsigned int irq, int dev_num,
 				    struct cpumask *affinity_cpu_mask,
 				    struct cpumask *default_cpu_mask)
 {
-	struct argos_irq_affinity *this;
+	struct argos_irq_affinity *this, *entry;
 	struct list_head *head;
 
 	if (!argos_pdata) {
@@ -243,6 +252,15 @@ static int argos_irq_affinity_setup(unsigned int irq, int dev_num,
 	this->default_cpu_mask = default_cpu_mask;
 
 	spin_lock(&argos_irq_lock);
+	list_for_each_entry(entry, head, entry) {
+		if (entry->irq == irq &&
+		    entry->affinity_cpu_mask == affinity_cpu_mask &&
+		    entry->default_cpu_mask == default_cpu_mask) {
+			spin_unlock(&argos_irq_lock);
+			kfree(this);
+			return 0;
+		}
+	}
 	list_add(&this->entry, head);
 	spin_unlock(&argos_irq_lock);
 

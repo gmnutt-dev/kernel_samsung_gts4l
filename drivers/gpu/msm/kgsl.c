@@ -289,7 +289,7 @@ static void kgsl_destroy_ion(struct kgsl_memdesc *memdesc)
 
 	if (meta != NULL) {
 		dma_buf_unmap_attachment(meta->attach, meta->table,
-			DMA_FROM_DEVICE);
+			DMA_TO_DEVICE);
 		dma_buf_detach(meta->dmabuf, meta->attach);
 		dma_buf_put(meta->dmabuf);
 		kfree(meta);
@@ -2678,7 +2678,7 @@ static int kgsl_setup_dma_buf(struct kgsl_device *device,
 {
 	int ret = 0;
 	struct scatterlist *s;
-	struct sg_table *sg_table;
+	struct sg_table *sg_table = NULL;
 	struct dma_buf_attachment *attach = NULL;
 	struct kgsl_dma_buf_meta *meta;
 
@@ -2708,7 +2708,7 @@ static int kgsl_setup_dma_buf(struct kgsl_device *device,
 	sg_table = dma_buf_map_attachment(attach, DMA_TO_DEVICE);
 
 	if (IS_ERR_OR_NULL(sg_table)) {
-		ret = PTR_ERR(sg_table);
+		ret = PTR_ERR(sg_table) ?: -ENOMEM;
 		goto out;
 	}
 
@@ -2737,10 +2737,15 @@ static int kgsl_setup_dma_buf(struct kgsl_device *device,
 
 out:
 	if (ret) {
+		if (!IS_ERR_OR_NULL(sg_table))
+			dma_buf_unmap_attachment(attach, sg_table, DMA_TO_DEVICE);
 		if (!IS_ERR_OR_NULL(attach))
 			dma_buf_detach(dmabuf, attach);
 
-
+		entry->priv_data = NULL;
+		entry->memdesc.sgt = NULL;
+		entry->memdesc.size = 0;
+		entry->memdesc.ops = NULL;
 		kfree(meta);
 	}
 

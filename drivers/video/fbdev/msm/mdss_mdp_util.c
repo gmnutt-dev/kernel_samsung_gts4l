@@ -1068,7 +1068,7 @@ static int mdss_mdp_get_img(struct msmfb_data *img,
 			}
 			do {
 				sg_ptr = ion_sg_table(iclient, data->ihandle);
-				if (sg_ptr == NULL) {
+				if (IS_ERR_OR_NULL(sg_ptr)) {
 					pr_err("ion sg table get failed\n");
 					ret = -EINVAL;
 					break;
@@ -1093,6 +1093,10 @@ static int mdss_mdp_get_img(struct msmfb_data *img,
 				ret = 0;
 			} while (0);
 
+			if (ret) {
+				ion_free(iclient, data->ihandle);
+				data->ihandle = NULL;
+			}
 			return ret;
 		}
 	}
@@ -1182,10 +1186,8 @@ static int mdss_mdp_map_buffer(struct mdss_mdp_img_data *data, bool rotator,
 	return ret;
 
 err_unmap:
-	dma_buf_unmap_attachment(data->srcp_attachment, data->srcp_table,
-		mdss_smmu_dma_data_direction(dir));
-	dma_buf_detach(data->srcp_dma_buf, data->srcp_attachment);
-	dma_buf_put(data->srcp_dma_buf);
+	/* Respect borrowed framebuffer attachments as on normal release. */
+	mdss_mdp_put_img(data, rotator, dir);
 	return ret;
 }
 
@@ -1227,11 +1229,16 @@ int mdss_mdp_data_map(struct mdss_mdp_data *data, bool rotator, int dir)
 	for (i = 0; i < data->num_planes; i++) {
 		rc = mdss_mdp_map_buffer(&data->p[i], rotator, dir);
 		if (rc) {
+			int j;
+
 			pr_err("failed to map buf p=%d\n", i);
-			while (i > 0) {
-				i--;
-				mdss_mdp_put_img(&data->p[i], rotator, dir);
+			/* The failing plane has already been released. */
+			for (j = 0; j < data->num_planes; j++) {
+				if (j != i)
+					mdss_mdp_put_img(&data->p[j], rotator, dir);
 			}
+			memset(data->p, 0, sizeof(data->p));
+			data->num_planes = 0;
 			break;
 		}
 	}
@@ -1244,8 +1251,17 @@ void mdss_mdp_data_free(struct mdss_mdp_data *data, bool rotator, int dir)
 	int i;
 
 	mdss_iommu_ctrl(1);
-	for (i = 0; i < data->num_planes && data->p[i].len; i++)
-		mdss_mdp_put_img(&data->p[i], rotator, dir);
+	/*
+	 * Imported planes own references before their length is mapped.
+	 * Synthetic format planes have no references to release.
+	 */
+	for (i = 0; i < data->num_planes && i < MAX_PLANES; i++) {
+		struct mdss_mdp_img_data *p = &data->p[i];
+
+		if (p->srcp_f.file || !IS_ERR_OR_NULL(p->srcp_dma_buf) ||
+		    !IS_ERR_OR_NULL(p->ihandle))
+			mdss_mdp_put_img(p, rotator, dir);
+	}
 	memset(&data->p, 0, sizeof(struct mdss_mdp_img_data) * MAX_PLANES);
 	mdss_iommu_ctrl(0);
 
