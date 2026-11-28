@@ -1,0 +1,48 @@
+name: Tab S4 experimental kernel
+on:
+  push:
+    branches:
+      - 'experiment/stage8-vendor-memory-integrity'
+    paths:
+      - '.github/workflows/tab-s4-kernel.yml'
+      - 'tools/tab-s4-ci/**'
+      - 'drivers/**'
+      - 'arch/**'
+      - 'mm/**'
+      - 'kernel/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: tab-s4-kernel-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    env:
+      ARCH: arm64
+      DEFCONFIG: gts4lwifi_defconfig
+      AK3_COMMIT: 41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev libncurses-dev build-essential libmpc3 libgmp10 libmpfr6 xz-utils zip unzip python3
+      - name: Fetch Linaro GCC 6.5.0
+        shell: bash
+        run: bash tools/tab-s4-ci/fetch-toolchain.sh
+      - name: Build and check configuration
+        shell: bash
+        run: bash tools/tab-s4-ci/build.sh
+      - name: Package AnyKernel3
+        shell: bash
+        run: bash tools/tab-s4-ci/package.sh
+      - name: Upload experimental installation bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: TabS4-Stage8A-SM-T830-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
