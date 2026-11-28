@@ -344,6 +344,20 @@ static atomic64_t stage7h_kgsl_commit_bytes = ATOMIC64_INIT(0);
 static atomic64_t stage7h_kgsl_destroy_bytes = ATOMIC64_INIT(0);
 static atomic64_t stage7h_kgsl_destroy_ge1s = ATOMIC64_INIT(0);
 static atomic64_t stage7h_kgsl_destroy_ge30s = ATOMIC64_INIT(0);
+static atomic64_t stage8b_signalled_fence_frees = ATOMIC64_INIT(0);
+static atomic64_t stage8b_signalled_fence_bytes = ATOMIC64_INIT(0);
+
+static int stage8b_kgsl_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE,
+		"signalled_fence_frees=%lld signalled_fence_bytes=%lld\n",
+		(long long)atomic64_read(&stage8b_signalled_fence_frees),
+		(long long)atomic64_read(&stage8b_signalled_fence_bytes));
+}
+static const struct kernel_param_ops stage8b_kgsl_ops = {
+	.get = stage8b_kgsl_get,
+};
+module_param_cb(stage8b_kgsl_stats, &stage8b_kgsl_ops, NULL, 0444);
 
 static int stage7h_kgsl_get(char *buf, const struct kernel_param *kp)
 {
@@ -1949,12 +1963,9 @@ long kgsl_ioctl_drawctxt_destroy(struct kgsl_device_private *dev_priv,
 	return 0;
 }
 
-static long gpumem_free_entry(struct kgsl_mem_entry *entry)
+static long gpumem_free_entry_pending(struct kgsl_mem_entry *entry)
 {
 	pid_t ptname = 0;
-
-	if (!kgsl_mem_entry_set_pend(entry))
-		return -EBUSY;
 
 	trace_kgsl_mem_free(entry);
 
@@ -1968,6 +1979,13 @@ static long gpumem_free_entry(struct kgsl_mem_entry *entry)
 	kgsl_mem_entry_put(entry);
 
 	return 0;
+}
+
+static long gpumem_free_entry(struct kgsl_mem_entry *entry)
+{
+	if (!kgsl_mem_entry_set_pend(entry))
+		return -EBUSY;
+	return gpumem_free_entry_pending(entry);
 }
 
 static void gpumem_free_func(struct kgsl_device *device,
@@ -2106,9 +2124,12 @@ static long gpuobj_free_on_fence(struct kgsl_device_private *dev_priv,
 	handle = kgsl_sync_fence_async_wait(event.fd,
 		gpuobj_free_fence_func, entry);
 
-	/* if handle is NULL the fence has already signaled */
-	if (handle == NULL)
-		return gpumem_free_entry(entry);
+	/* Already own pending_free; no asynchronous callback was queued. */
+	if (handle == NULL) {
+		atomic64_inc(&stage8b_signalled_fence_frees);
+		atomic64_add(entry->memdesc.size, &stage8b_signalled_fence_bytes);
+		return gpumem_free_entry_pending(entry);
+	}
 
 	if (IS_ERR(handle)) {
 		kgsl_mem_entry_unset_pend(entry);
