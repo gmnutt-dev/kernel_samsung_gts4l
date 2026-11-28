@@ -12,412 +12,339 @@
  */
 
 #include <linux/kernel.h>
-#include <linux/kref.h>
 #include <linux/slab.h>
 #include <linux/rbtree.h>
 #include <linux/mutex.h>
 #include <linux/err.h>
+#include <linux/moduleparam.h>
+#include <linux/atomic.h>
 #include <asm/barrier.h>
-
 #include <linux/msm_dma_iommu_mapping.h>
 
-/**
- * struct msm_iommu_map - represents a mapping of an ion buffer to an iommu
- * @lnode - list node to exist in the buffer's list of iommu mappings
- * @dev - Device this is mapped to. Used as key
- * @sgl - The scatterlist for this mapping
- * @nents - Number of entries in sgl
- * @dir - The direction for the unmap.
- * @meta - Backpointer to the meta this guy belongs to.
- * @ref - for reference counting this mapping
- *
- * Represents a mapping of one dma_buf buffer to a particular device
- * and address range. There may exist other mappings of this buffer in
- * different devices. All mappings will have the same cacheability and security.
+/*
+ * A map has active callers and, optionally, one delayed-unmap cache hold.
+ * The caller must hold a dma_buf reference while it owns an active map.
+ * Serialize lookup, DMA operations and deletion under the same mutex so
+ * neither an empty meta nor its backing scatterlist can disappear mid-call.
  */
 struct msm_iommu_map {
 	struct list_head lnode;
-	struct rb_node node;
 	struct device *dev;
-	struct scatterlist sgl;
+	struct sg_table table;
 	unsigned int nents;
 	enum dma_data_direction dir;
-	struct msm_iommu_meta *meta;
-	struct kref ref;
+	struct dma_attrs attrs;
+	unsigned int users;
+	bool cached;
 };
 
 struct msm_iommu_meta {
 	struct rb_node node;
 	struct list_head iommu_maps;
-	struct kref ref;
-	struct mutex lock;
 	void *buffer;
 };
 
-static struct rb_root iommu_root;
+static struct rb_root iommu_root = RB_ROOT;
 static DEFINE_MUTEX(msm_iommu_map_mutex);
+static atomic64_t stage8b_maps = ATOMIC64_INIT(0);
+static atomic64_t stage8b_unmaps = ATOMIC64_INIT(0);
+static atomic64_t stage8b_reuses = ATOMIC64_INIT(0);
+static atomic64_t stage8b_active = ATOMIC64_INIT(0);
+static atomic64_t stage8b_final_active = ATOMIC64_INIT(0);
+static atomic64_t stage8b_failed = ATOMIC64_INIT(0);
 
-static void msm_iommu_meta_add(struct msm_iommu_meta *meta)
+static int stage8b_iommu_get(char *buf, const struct kernel_param *kp)
 {
-	struct rb_root *root = &iommu_root;
-	struct rb_node **p = &root->rb_node;
-	struct rb_node *parent = NULL;
-	struct msm_iommu_meta *entry;
-
-	while (*p) {
-		parent = *p;
-		entry = rb_entry(parent, struct msm_iommu_meta, node);
-
-		if (meta->buffer < entry->buffer) {
-			p = &(*p)->rb_left;
-		} else if (meta->buffer > entry->buffer) {
-			p = &(*p)->rb_right;
-		} else {
-			pr_err("%s: dma_buf %p already exists\n", __func__,
-				entry->buffer);
-			BUG();
-		}
-	}
-
-	rb_link_node(&meta->node, parent, p);
-	rb_insert_color(&meta->node, root);
+	return scnprintf(buf, PAGE_SIZE,
+		"maps=%lld unmaps=%lld reuses=%lld active_users=%lld final_active=%lld failed=%lld\n",
+		(long long)atomic64_read(&stage8b_maps),
+		(long long)atomic64_read(&stage8b_unmaps),
+		(long long)atomic64_read(&stage8b_reuses),
+		(long long)atomic64_read(&stage8b_active),
+		(long long)atomic64_read(&stage8b_final_active),
+		(long long)atomic64_read(&stage8b_failed));
 }
+static const struct kernel_param_ops stage8b_iommu_ops = {
+	.get = stage8b_iommu_get,
+};
+module_param_cb(stage8b_iommu_stats, &stage8b_iommu_ops, NULL, 0444);
 
 static struct msm_iommu_meta *msm_iommu_meta_lookup(void *buffer)
 {
-	struct rb_root *root = &iommu_root;
-	struct rb_node **p = &root->rb_node;
-	struct rb_node *parent = NULL;
-	struct msm_iommu_meta *entry = NULL;
-
-	while (*p) {
-		parent = *p;
-		entry = rb_entry(parent, struct msm_iommu_meta, node);
-
-		if (buffer < entry->buffer)
-			p = &(*p)->rb_left;
-		else if (buffer > entry->buffer)
-			p = &(*p)->rb_right;
-		else
-			return entry;
-	}
-
-	return NULL;
-}
-
-static void msm_iommu_add(struct msm_iommu_meta *meta,
-			  struct msm_iommu_map *iommu)
-{
-	struct msm_iommu_map *entry;
-
-	list_for_each_entry(entry, &meta->iommu_maps, lnode) {
-		if (entry->dev == iommu->dev) {
-			pr_err("%s: dma_buf %p already has mapping to device %p\n",
-				__func__, meta->buffer, iommu->dev);
-			BUG();
-		}
-	}
-	INIT_LIST_HEAD(&iommu->lnode);
-	list_add(&iommu->lnode, &meta->iommu_maps);
-}
-
-
-static struct msm_iommu_map *msm_iommu_lookup(struct msm_iommu_meta *meta,
-					      struct device *dev)
-{
-	struct msm_iommu_map *entry;
-
-	list_for_each_entry(entry, &meta->iommu_maps, lnode) {
-		if (entry->dev == dev)
-			return entry;
-	}
-
-	return NULL;
-}
-
-static struct msm_iommu_meta *msm_iommu_meta_create(struct dma_buf *dma_buf)
-{
+	struct rb_node *node = iommu_root.rb_node;
 	struct msm_iommu_meta *meta;
 
+	while (node) {
+		meta = rb_entry(node, struct msm_iommu_meta, node);
+		if (buffer < meta->buffer)
+			node = node->rb_left;
+		else if (buffer > meta->buffer)
+			node = node->rb_right;
+		else
+			return meta;
+	}
+	return NULL;
+}
+
+static struct msm_iommu_meta *msm_iommu_meta_create(void *buffer)
+{
+	struct rb_node **link = &iommu_root.rb_node, *parent = NULL;
+	struct msm_iommu_meta *meta, *entry;
+
 	meta = kzalloc(sizeof(*meta), GFP_KERNEL);
-
 	if (!meta)
-		return ERR_PTR(-ENOMEM);
-
+		return NULL;
+	meta->buffer = buffer;
 	INIT_LIST_HEAD(&meta->iommu_maps);
-	meta->buffer = dma_buf->priv;
-	kref_init(&meta->ref);
-	mutex_init(&meta->lock);
-	msm_iommu_meta_add(meta);
-
+	while (*link) {
+		parent = *link;
+		entry = rb_entry(parent, struct msm_iommu_meta, node);
+		if (buffer < entry->buffer)
+			link = &parent->rb_left;
+		else
+			link = &parent->rb_right;
+	}
+	rb_link_node(&meta->node, parent, link);
+	rb_insert_color(&meta->node, &iommu_root);
 	return meta;
 }
 
-static void msm_iommu_meta_put(struct msm_iommu_meta *meta);
-
-static inline int __msm_dma_map_sg(struct device *dev, struct scatterlist *sg,
-				   int nents, enum dma_data_direction dir,
-				   struct dma_buf *dma_buf,
-				   struct dma_attrs *attrs)
+static void msm_iommu_meta_reap(struct msm_iommu_meta *meta)
 {
-	struct msm_iommu_map *iommu_map;
-	struct msm_iommu_meta *iommu_meta = NULL;
-	int ret = 0;
-	bool extra_meta_ref_taken = false;
-	int late_unmap = !dma_get_attr(DMA_ATTR_NO_DELAYED_UNMAP, attrs);
-
-	mutex_lock(&msm_iommu_map_mutex);
-	iommu_meta = msm_iommu_meta_lookup(dma_buf->priv);
-
-	if (!iommu_meta) {
-		iommu_meta = msm_iommu_meta_create(dma_buf);
-
-		if (IS_ERR(iommu_meta)) {
-			mutex_unlock(&msm_iommu_map_mutex);
-			ret = PTR_ERR(iommu_meta);
-			goto out;
-		}
-		if (late_unmap) {
-			kref_get(&iommu_meta->ref);
-			extra_meta_ref_taken = true;
-		}
-	} else {
-		kref_get(&iommu_meta->ref);
+	if (list_empty(&meta->iommu_maps)) {
+		rb_erase(&meta->node, &iommu_root);
+		kfree(meta);
 	}
-
-	mutex_unlock(&msm_iommu_map_mutex);
-
-	mutex_lock(&iommu_meta->lock);
-	iommu_map = msm_iommu_lookup(iommu_meta, dev);
-	if (!iommu_map) {
-		iommu_map = kmalloc(sizeof(*iommu_map), GFP_ATOMIC);
-
-		if (!iommu_map) {
-			ret = -ENOMEM;
-			goto out_unlock;
-		}
-
-		ret = dma_map_sg_attrs(dev, sg, nents, dir, attrs);
-		if (ret != nents) {
-			kfree(iommu_map);
-			goto out_unlock;
-		}
-
-		kref_init(&iommu_map->ref);
-		if (late_unmap)
-			kref_get(&iommu_map->ref);
-		iommu_map->meta = iommu_meta;
-		iommu_map->sgl.dma_address = sg->dma_address;
-		iommu_map->sgl.dma_length = sg->dma_length;
-		iommu_map->dev = dev;
-		msm_iommu_add(iommu_meta, iommu_map);
-
-	} else {
-		sg->dma_address = iommu_map->sgl.dma_address;
-		sg->dma_length = iommu_map->sgl.dma_length;
-
-		kref_get(&iommu_map->ref);
-		if (is_device_dma_coherent(dev))
-			/*
-			 * Ensure all outstanding changes for coherent
-			 * buffers are applied to the cache before any
-			 * DMA occurs.
-			 */
-			dmb(ish);
-		ret = nents;
-	}
-	mutex_unlock(&iommu_meta->lock);
-	return ret;
-
-out_unlock:
-	mutex_unlock(&iommu_meta->lock);
-out:
-	if (!IS_ERR(iommu_meta)) {
-		if (extra_meta_ref_taken)
-			msm_iommu_meta_put(iommu_meta);
-		msm_iommu_meta_put(iommu_meta);
-	}
-	return ret;
-
 }
 
-/*
- * We are not taking a reference to the dma_buf here. It is expected that
- * clients hold reference to the dma_buf until they are done with mapping and
- * unmapping.
- */
-int msm_dma_map_sg_attrs(struct device *dev, struct scatterlist *sg, int nents,
-		   enum dma_data_direction dir, struct dma_buf *dma_buf,
-		   struct dma_attrs *attrs)
+static struct msm_iommu_map *msm_iommu_lookup(struct msm_iommu_meta *meta,
+		struct device *dev)
 {
-	int ret;
+	struct msm_iommu_map *map;
 
-	if (IS_ERR_OR_NULL(dev)) {
-		pr_err("%s: dev pointer is invalid\n", __func__);
-		return -EINVAL;
-	}
-
-	if (IS_ERR_OR_NULL(sg)) {
-		pr_err("%s: sg table pointer is invalid\n", __func__);
-		return -EINVAL;
-	}
-
-	if (IS_ERR_OR_NULL(dma_buf)) {
-		pr_err("%s: dma_buf pointer is invalid\n", __func__);
-		return -EINVAL;
-	}
-
-	ret = __msm_dma_map_sg(dev, sg, nents, dir, dma_buf, attrs);
-
-	return ret;
-}
-EXPORT_SYMBOL(msm_dma_map_sg_attrs);
-
-static void msm_iommu_meta_destroy(struct kref *kref)
-{
-	struct msm_iommu_meta *meta = container_of(kref, struct msm_iommu_meta,
-						ref);
-
-	if (!list_empty(&meta->iommu_maps)) {
-		WARN(1, "%s: DMA Buffer %p being destroyed with outstanding iommu mappins!\n", __func__,
-			meta->buffer);
-	}
-	rb_erase(&meta->node, &iommu_root);
-	kfree(meta);
+	list_for_each_entry(map, &meta->iommu_maps, lnode)
+		if (map->dev == dev)
+			return map;
+	return NULL;
 }
 
-static void msm_iommu_meta_put(struct msm_iommu_meta *meta)
+/* Own a complete scatterlist until the actual DMA unmap. */
+static void msm_iommu_map_release(struct msm_iommu_map *map)
 {
-	/*
-	 * Need to lock here to prevent race against map/unmap
-	 */
-	mutex_lock(&msm_iommu_map_mutex);
-	kref_put(&meta->ref, msm_iommu_meta_destroy);
-	mutex_unlock(&msm_iommu_map_mutex);
-}
-
-static void msm_iommu_map_release(struct kref *kref)
-{
-	struct msm_iommu_map *map = container_of(kref, struct msm_iommu_map,
-						ref);
-
 	list_del(&map->lnode);
-	dma_unmap_sg(map->dev, &map->sgl, map->nents, map->dir);
+	dma_unmap_sg_attrs(map->dev, map->table.sgl, map->nents,
+			map->dir, &map->attrs);
+	sg_free_table(&map->table);
+	atomic64_inc(&stage8b_unmaps);
 	kfree(map);
 }
 
-void msm_dma_unmap_sg(struct device *dev, struct scatterlist *sgl, int nents,
-		      enum dma_data_direction dir, struct dma_buf *dma_buf)
+static bool msm_iommu_map_matches(struct msm_iommu_map *map,
+		struct scatterlist *sg, int nents, enum dma_data_direction dir,
+		struct dma_attrs *attrs)
 {
-	struct msm_iommu_map *iommu_map;
+	struct scatterlist *src, *saved = map->table.sgl;
+	int i;
+
+	if (map->nents != nents || map->dir != dir)
+		return false;
+	for (i = 0; i < DMA_ATTR_MAX; i++) {
+		if (i == DMA_ATTR_NO_DELAYED_UNMAP)
+			continue;
+		if (dma_get_attr(i, &map->attrs) != dma_get_attr(i, attrs))
+			return false;
+	}
+	for_each_sg(sg, src, nents, i) {
+		if (sg_page(src) != sg_page(saved) ||
+		    src->offset != saved->offset || src->length != saved->length)
+			return false;
+		saved = sg_next(saved);
+	}
+	return true;
+}
+
+static void msm_iommu_copy_dma(struct msm_iommu_map *map,
+		struct scatterlist *sg)
+{
+	struct scatterlist *dst, *saved = map->table.sgl;
+	int i;
+
+	for_each_sg(sg, dst, map->nents, i) {
+		sg_dma_address(dst) = sg_dma_address(saved);
+		sg_dma_len(dst) = sg_dma_len(saved);
+		saved = sg_next(saved);
+	}
+}
+
+int msm_dma_map_sg_attrs(struct device *dev, struct scatterlist *sg, int nents,
+		enum dma_data_direction dir, struct dma_buf *dma_buf,
+		struct dma_attrs *attrs)
+{
 	struct msm_iommu_meta *meta;
+	struct msm_iommu_map *map;
+	struct scatterlist *src, *dst;
+	bool cached = !dma_get_attr(DMA_ATTR_NO_DELAYED_UNMAP, attrs);
+	int ret, i;
+
+	if (IS_ERR_OR_NULL(dev) || IS_ERR_OR_NULL(sg) ||
+	    IS_ERR_OR_NULL(dma_buf) || nents <= 0)
+		return -EINVAL;
 
 	mutex_lock(&msm_iommu_map_mutex);
 	meta = msm_iommu_meta_lookup(dma_buf->priv);
 	if (!meta) {
-		WARN(1, "%s: (%p) was never mapped\n", __func__, dma_buf);
-		mutex_unlock(&msm_iommu_map_mutex);
-		goto out;
-
-	}
-	mutex_unlock(&msm_iommu_map_mutex);
-
-	mutex_lock(&meta->lock);
-	iommu_map = msm_iommu_lookup(meta, dev);
-
-	if (!iommu_map) {
-		WARN(1, "%s: (%p) was never mapped for device  %p\n", __func__,
-				dma_buf, dev);
-		mutex_unlock(&meta->lock);
-		goto out;
+		meta = msm_iommu_meta_create(dma_buf->priv);
+		if (!meta) {
+			ret = -ENOMEM;
+			goto out;
+		}
 	}
 
-	/*
-	 * Save direction for later use when we actually unmap.
-	 * Not used right now but in the future if we go to coherent mapping
-	 * API we might want to call the appropriate API when client asks
-	 * to unmap
-	 */
-	iommu_map->dir = dir;
+	map = msm_iommu_lookup(meta, dev);
+	if (map && !msm_iommu_map_matches(map, sg, nents, dir, attrs)) {
+		/* A cached mapping may be replaced, an active one may not. */
+		if (map->users) {
+			ret = -EBUSY;
+			goto out_reap;
+		}
+		msm_iommu_map_release(map);
+		map = NULL;
+	}
+	if (map) {
+		map->users++;
+		map->cached |= cached;
+		msm_iommu_copy_dma(map, sg);
+		if (is_device_dma_coherent(dev))
+			dmb(ish);
+		atomic64_inc(&stage8b_reuses);
+		atomic64_inc(&stage8b_active);
+		ret = nents;
+		goto out;
+	}
 
-	kref_put(&iommu_map->ref, msm_iommu_map_release);
-	mutex_unlock(&meta->lock);
+	map = kzalloc(sizeof(*map), GFP_KERNEL);
+	if (!map) {
+		ret = -ENOMEM;
+		goto out_reap;
+	}
+	ret = sg_alloc_table(&map->table, nents, GFP_KERNEL);
+	if (ret)
+		goto out_free;
+	map->nents = nents;
+	map->dir = dir;
+	map->dev = dev;
+	if (attrs)
+		map->attrs = *attrs;
+	dst = map->table.sgl;
+	for_each_sg(sg, src, nents, i) {
+		sg_set_page(dst, sg_page(src), src->length, src->offset);
+		dst = sg_next(dst);
+	}
 
-	msm_iommu_meta_put(meta);
+	ret = dma_map_sg_attrs(dev, map->table.sgl, nents, dir, &map->attrs);
+	/* Preserve the vendor API's expectation of nents mapped entries. */
+	if (ret != nents) {
+		if (ret > 0)
+			dma_unmap_sg_attrs(dev, map->table.sgl, nents, dir,
+					&map->attrs);
+		if (ret >= 0)
+			ret = 0;
+		goto out_table;
+	}
 
+	map->users = 1;
+	map->cached = cached;
+	list_add(&map->lnode, &meta->iommu_maps);
+	msm_iommu_copy_dma(map, sg);
+	atomic64_inc(&stage8b_maps);
+	atomic64_inc(&stage8b_active);
+	goto out;
+
+out_table:
+	sg_free_table(&map->table);
+out_free:
+	kfree(map);
+out_reap:
+	msm_iommu_meta_reap(meta);
 out:
-	return;
+	if (ret <= 0)
+		atomic64_inc(&stage8b_failed);
+	mutex_unlock(&msm_iommu_map_mutex);
+	return ret;
+}
+EXPORT_SYMBOL(msm_dma_map_sg_attrs);
+
+void msm_dma_unmap_sg(struct device *dev, struct scatterlist *sgl, int nents,
+		enum dma_data_direction dir, struct dma_buf *dma_buf)
+{
+	struct msm_iommu_meta *meta;
+	struct msm_iommu_map *map;
+
+	mutex_lock(&msm_iommu_map_mutex);
+	meta = msm_iommu_meta_lookup(dma_buf->priv);
+	map = meta ? msm_iommu_lookup(meta, dev) : NULL;
+	if (WARN_ON(!map || !map->users))
+		goto out;
+	map->users--;
+	atomic64_dec(&stage8b_active);
+	if (!map->users && !map->cached)
+		msm_iommu_map_release(map);
+	msm_iommu_meta_reap(meta);
+out:
+	mutex_unlock(&msm_iommu_map_mutex);
 }
 EXPORT_SYMBOL(msm_dma_unmap_sg);
 
 int msm_dma_unmap_all_for_dev(struct device *dev)
 {
-	int ret = 0;
+	struct rb_node *node, *next;
 	struct msm_iommu_meta *meta;
-	struct rb_root *root;
-	struct rb_node *meta_node;
+	struct msm_iommu_map *map;
+	int ret = 0;
 
 	mutex_lock(&msm_iommu_map_mutex);
-	root = &iommu_root;
-	meta_node = rb_first(root);
-	while (meta_node) {
-		struct msm_iommu_map *iommu_map;
-		struct msm_iommu_map *iommu_map_next;
-
-		meta = rb_entry(meta_node, struct msm_iommu_meta, node);
-		mutex_lock(&meta->lock);
-		list_for_each_entry_safe(iommu_map, iommu_map_next,
-						&meta->iommu_maps, lnode)
-			if (iommu_map->dev == dev)
-				if (!kref_put(&iommu_map->ref,
-						msm_iommu_map_release))
-					ret = -EINVAL;
-
-		mutex_unlock(&meta->lock);
-		meta_node = rb_next(meta_node);
+	for (node = rb_first(&iommu_root); node; node = next) {
+		next = rb_next(node);
+		meta = rb_entry(node, struct msm_iommu_meta, node);
+		map = msm_iommu_lookup(meta, dev);
+		if (!map)
+			continue;
+		/* Discard cache ownership only; never steal an active user. */
+		map->cached = false;
+		if (map->users)
+			ret = -EINVAL;
+		else
+			msm_iommu_map_release(map);
+		msm_iommu_meta_reap(meta);
 	}
 	mutex_unlock(&msm_iommu_map_mutex);
-
 	return ret;
 }
 EXPORT_SYMBOL(msm_dma_unmap_all_for_dev);
 
 /*
- * Only to be called by ION code when a buffer is freed
+ * ION calls this at final backing-buffer destruction, when no valid DMA
+ * caller can still hold a reference. Remove all translations before those
+ * pages can be reused. An active user here violates the caller contract;
+ * count and warn rather than silently orphaning the mapping.
  */
 void msm_dma_buf_freed(void *buffer)
 {
-	struct msm_iommu_map *iommu_map;
-	struct msm_iommu_map *iommu_map_next;
 	struct msm_iommu_meta *meta;
+	struct msm_iommu_map *map, *next;
 
 	mutex_lock(&msm_iommu_map_mutex);
 	meta = msm_iommu_meta_lookup(buffer);
-	if (!meta) {
-		/* Already unmapped (assuming no late unmapping) */
-		mutex_unlock(&msm_iommu_map_mutex);
+	if (!meta)
 		goto out;
-
+	list_for_each_entry_safe(map, next, &meta->iommu_maps, lnode) {
+		if (WARN_ON(map->users)) {
+			atomic64_add(map->users, &stage8b_final_active);
+			atomic64_sub(map->users, &stage8b_active);
+		}
+		msm_iommu_map_release(map);
 	}
-	mutex_unlock(&msm_iommu_map_mutex);
-
-	mutex_lock(&meta->lock);
-
-	list_for_each_entry_safe(iommu_map, iommu_map_next, &meta->iommu_maps,
-				 lnode)
-		kref_put(&iommu_map->ref, msm_iommu_map_release);
-
-	if (!list_empty(&meta->iommu_maps)) {
-		WARN(1, "%s: DMA Buffer %p being destroyed with outstanding iommu mappins!\n", __func__,
-			meta->buffer);
-	}
-
-	INIT_LIST_HEAD(&meta->iommu_maps);
-	mutex_unlock(&meta->lock);
-
-	msm_iommu_meta_put(meta);
+	msm_iommu_meta_reap(meta);
 out:
-	return;
-
+	mutex_unlock(&msm_iommu_map_mutex);
 }
-
