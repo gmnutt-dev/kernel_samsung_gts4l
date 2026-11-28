@@ -1210,6 +1210,8 @@ static int mdss_mdp_data_get(struct mdss_mdp_data *data,
 				i--;
 				mdss_mdp_put_img(&data->p[i], rotator, dir);
 			}
+			/* Do not leave released handles in a reusable buffer. */
+			memset(data->p, 0, sizeof(data->p));
 			break;
 		}
 	}
