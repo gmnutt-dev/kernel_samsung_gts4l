@@ -14,6 +14,7 @@
 #include <linux/dma-direction.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
+#include <linux/moduleparam.h>
 #include <linux/bsearch.h>
 #include <linux/delay.h>
 #include <media/msm_vidc.h>
@@ -537,6 +538,94 @@ static inline void save_v4l2_buffer(struct v4l2_buffer *b,
 	}
 }
 
+static atomic64_t stage8b_vidc_rollback_planes = ATOMIC64_INIT(0);
+static atomic64_t stage8b_vidc_owned_frees = ATOMIC64_INIT(0);
+static atomic64_t stage8b_vidc_borrow_puts = ATOMIC64_INIT(0);
+
+static int stage8b_vidc_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE,
+		"rollback_planes=%lld owned_frees=%lld borrowed_puts=%lld\n",
+		(long long)atomic64_read(&stage8b_vidc_rollback_planes),
+		(long long)atomic64_read(&stage8b_vidc_owned_frees),
+		(long long)atomic64_read(&stage8b_vidc_borrow_puts));
+}
+static const struct kernel_param_ops stage8b_vidc_ops = {
+	.get = stage8b_vidc_get,
+};
+module_param_cb(stage8b_vidc_stats, &stage8b_vidc_ops, NULL, 0444);
+
+/* registeredbufs.lock protects owners and all borrowed references. */
+static void vidc_put_borrowed_planes(struct msm_vidc_inst *inst,
+		struct buffer_info *bi)
+{
+	struct buffer_info *owner;
+	int i, j;
+	bool found;
+
+	for (i = 0; i < min(bi->num_planes, VIDEO_MAX_PLANES); i++) {
+		if (!bi->handle[i] || bi->mapped[i])
+			continue;
+		found = false;
+		list_for_each_entry(owner, &inst->registeredbufs.list, list) {
+			for (j = 0; j < min(owner->num_planes, VIDEO_MAX_PLANES); j++) {
+				if (owner->mapped[j] && owner->handle[j] == bi->handle[i]) {
+					if (!WARN_ON(owner->same_fd_ref[j] <= 0)) {
+						owner->same_fd_ref[j]--;
+						atomic64_inc(&stage8b_vidc_borrow_puts);
+					}
+					found = true;
+					break;
+				}
+			}
+			if (found)
+				break;
+		}
+		WARN_ON(!found);
+		bi->handle[i] = NULL;
+		bi->fd[i] = 0;
+		bi->device_addr[i] = 0;
+		bi->uvaddr[i] = 0;
+	}
+}
+
+/* Free only owned planes with no remaining borrowers. */
+static bool vidc_release_owned_planes(struct msm_vidc_inst *inst,
+		struct buffer_info *bi)
+{
+	int i;
+	bool retained = false;
+
+	for (i = 0; i < min(bi->num_planes, VIDEO_MAX_PLANES); i++) {
+		if (!bi->handle[i] || !bi->mapped[i])
+			continue;
+		if (bi->same_fd_ref[i]) {
+			retained = true;
+			continue;
+		}
+		msm_comm_smem_free(inst, bi->handle[i]);
+		atomic64_inc(&stage8b_vidc_owned_frees);
+		bi->handle[i] = NULL;
+		bi->mapped[i] = false;
+		bi->fd[i] = 0;
+		bi->device_addr[i] = 0;
+		bi->uvaddr[i] = 0;
+	}
+	return retained;
+}
+
+static void vidc_reap_inactive(struct msm_vidc_inst *inst)
+{
+	struct buffer_info *bi, *next;
+
+	list_for_each_entry_safe(bi, next, &inst->registeredbufs.list, list) {
+		if (bi->inactive && !vidc_release_owned_planes(inst, bi)) {
+			list_del(&bi->list);
+			kfree(bi);
+		}
+	}
+}
+
 int map_and_register_buf(struct msm_vidc_inst *inst, struct v4l2_buffer *b)
 {
 	struct buffer_info *binfo = NULL;
@@ -600,12 +689,15 @@ int map_and_register_buf(struct msm_vidc_inst *inst, struct v4l2_buffer *b)
 				&inst->registeredbufs.list, list) {
 				if (iterator == temp) {
 					rc = buf_ref_get(inst, temp);
-					save_v4l2_buffer(b, temp);
+					if (rc >= 0)
+						save_v4l2_buffer(b, temp);
 					break;
 				}
 			}
 		}
 		mutex_unlock(&inst->registeredbufs.lock);
+		if (rc < 0)
+			goto exit;
 		/*
 		 * rc == 1,
 		 * buffer is mapped, fw has released all reference, so skip
@@ -666,16 +758,30 @@ int map_and_register_buf(struct msm_vidc_inst *inst, struct v4l2_buffer *b)
 	return 0;
 
 exit:
-	kfree(binfo);
+	if (binfo) {
+		int j;
+
+		for (j = 0; j < min(binfo->num_planes, VIDEO_MAX_PLANES); j++) {
+			if (binfo->handle[j]) {
+				b->m.planes[j].m.userptr = binfo->uvaddr[j];
+				atomic64_inc(&stage8b_vidc_rollback_planes);
+			}
+		}
+		mutex_lock(&inst->registeredbufs.lock);
+		vidc_put_borrowed_planes(inst, binfo);
+		vidc_release_owned_planes(inst, binfo);
+		vidc_reap_inactive(inst);
+		mutex_unlock(&inst->registeredbufs.lock);
+		kfree(binfo);
+	}
 	return rc;
 }
 
 int unmap_and_deregister_buf(struct msm_vidc_inst *inst,
 			struct buffer_info *binfo)
 {
-	int i = 0;
 	struct buffer_info *temp = NULL;
-	bool found = false, keep_node = false;
+	bool found = false;
 
 	if (!inst || !binfo) {
 		dprintk(VIDC_ERR, "%s invalid param: %pK %pK\n",
@@ -706,44 +812,10 @@ int unmap_and_deregister_buf(struct msm_vidc_inst *inst,
 	if (!found || !temp || !temp->pending_deletion || !temp->dequeued)
 		goto exit;
 
-	for (i = 0; i < temp->num_planes; i++) {
-		dprintk(VIDC_DBG,
-			"%s: [UNMAP] binfo = %pK, handle[%d] = %pK, device_addr = %pa, fd = %d, offset = %d, mapped = %d\n",
-			__func__, temp, i, temp->handle[i],
-			&temp->device_addr[i], temp->fd[i],
-			temp->buff_off[i], temp->mapped[i]);
-		/*
-		* Unmap the handle only if the buffer has been mapped and no
-		* other buffer has a reference to this buffer.
-		* In case of buffers with same fd, we will map the buffer only
-		* once and subsequent buffers will refer to the mapped buffer's
-		* device address.
-		* For buffers which share the same fd, do not unmap and keep
-		* the buffer info in registered list.
-		*/
-		if (temp->handle[i] && temp->mapped[i] &&
-			!temp->same_fd_ref[i]) {
-			msm_comm_smem_free(inst,
-				temp->handle[i]);
-		}
-
-		if (temp->same_fd_ref[i])
-			keep_node = true;
-		else {
-			temp->fd[i] = 0;
-			temp->handle[i] = 0;
-			temp->device_addr[i] = 0;
-			temp->uvaddr[i] = 0;
-		}
-	}
-	if (!keep_node) {
-		dprintk(VIDC_DBG, "[UNMAP] AND-FREED binfo: %pK\n", temp);
-		list_del(&temp->list);
-		kfree(temp);
-	} else {
-		temp->inactive = true;
-		dprintk(VIDC_DBG, "[UNMAP] NOT-FREED binfo: %pK\n", temp);
-	}
+	/* Existing caller established firmware release and userspace dequeue. */
+	vidc_put_borrowed_planes(inst, temp);
+	temp->inactive = true;
+	vidc_reap_inactive(inst);
 exit:
 	return 0;
 }
@@ -862,7 +934,7 @@ EXPORT_SYMBOL(msm_vidc_prepare_buf);
 int msm_vidc_release_buffers(void *instance, int buffer_type)
 {
 	struct msm_vidc_inst *inst = instance;
-	struct buffer_info *bi, *dummy;
+	struct buffer_info *bi;
 	struct v4l2_buffer buffer_info;
 	struct v4l2_plane plane[VIDEO_MAX_PLANES];
 	struct vb2_buf_entry *temp, *next;
@@ -897,7 +969,7 @@ int msm_vidc_release_buffers(void *instance, int buffer_type)
 	list_for_each_entry(bi, &inst->registeredbufs.list, list) {
 		bool release_buf = false;
 
-		if (bi->type == buffer_type) {
+		if (bi->type == buffer_type && !bi->inactive) {
 			buffer_info.type = bi->type;
 			for (i = 0; i < min(bi->num_planes, VIDEO_MAX_PLANES);
 						i++) {
@@ -934,23 +1006,14 @@ int msm_vidc_release_buffers(void *instance, int buffer_type)
 
 free_and_unmap:
 	mutex_lock(&inst->registeredbufs.lock);
-	list_for_each_entry_safe(bi, dummy, &inst->registeredbufs.list, list) {
+	/* First drop borrowers, then release inactive owners with no borrowers. */
+	list_for_each_entry(bi, &inst->registeredbufs.list, list) {
 		if (bi->type == buffer_type) {
-			list_del(&bi->list);
-			for (i = 0; i < bi->num_planes; i++) {
-				if (bi->handle[i] && bi->mapped[i]) {
-					dprintk(VIDC_DBG,
-						"%s: [UNMAP] binfo = %pK, handle[%d] = %pK, device_addr = %pa, fd = %d, offset = %d, mapped = %d\n",
-						__func__, bi, i, bi->handle[i],
-						&bi->device_addr[i], bi->fd[i],
-						bi->buff_off[i], bi->mapped[i]);
-					msm_comm_smem_free(inst,
-							bi->handle[i]);
-				}
-			}
-			kfree(bi);
+			vidc_put_borrowed_planes(inst, bi);
+			bi->inactive = true;
 		}
 	}
+	vidc_reap_inactive(inst);
 	mutex_unlock(&inst->registeredbufs.lock);
 
 	mutex_lock(&inst->pendingq.lock);
@@ -1518,6 +1581,8 @@ int msm_vidc_destroy(struct msm_vidc_inst *inst)
 	mutex_unlock(&core->lock);
 
 	msm_comm_ctrl_deinit(inst);
+	/* Final instance reference: no response callback can enqueue again. */
+	msm_comm_purge_pending_getprop(inst);
 
 	DEINIT_MSM_VIDC_LIST(&inst->pendingq);
 	DEINIT_MSM_VIDC_LIST(&inst->scratchbufs);
@@ -1554,7 +1619,7 @@ static void close_helper(struct kref *kref)
 int msm_vidc_close(void *instance)
 {
 	struct msm_vidc_inst *inst = instance;
-	struct buffer_info *bi, *dummy;
+	struct buffer_info *bi;
 	int rc = 0, i = 0;
 
 	if (!inst || !inst->core)
@@ -1562,21 +1627,13 @@ int msm_vidc_close(void *instance)
 
 
 	mutex_lock(&inst->registeredbufs.lock);
-	list_for_each_entry_safe(bi, dummy, &inst->registeredbufs.list, list) {
+	list_for_each_entry(bi, &inst->registeredbufs.list, list) {
 		if (bi->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
-			int i = 0;
-
-			list_del(&bi->list);
-
-			for (i = 0; i < min(bi->num_planes, VIDEO_MAX_PLANES);
-					i++) {
-				if (bi->handle[i] && bi->mapped[i])
-					msm_comm_smem_free(inst, bi->handle[i]);
-			}
-
-			kfree(bi);
+			vidc_put_borrowed_planes(inst, bi);
+			bi->inactive = true;
 		}
 	}
+	vidc_reap_inactive(inst);
 	mutex_unlock(&inst->registeredbufs.lock);
 
 	cleanup_instance(inst);

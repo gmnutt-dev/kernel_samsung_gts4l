@@ -87,6 +87,19 @@ struct getprop_buf {
 	void *data;
 };
 
+void msm_comm_purge_pending_getprop(struct msm_vidc_inst *inst)
+{
+	struct getprop_buf *buf, *next;
+
+	mutex_lock(&inst->pending_getpropq.lock);
+	list_for_each_entry_safe(buf, next, &inst->pending_getpropq.list, list) {
+		list_del(&buf->list);
+		kfree(buf->data);
+		kfree(buf);
+	}
+	mutex_unlock(&inst->pending_getpropq.lock);
+}
+
 static void msm_comm_generate_session_error(struct msm_vidc_inst *inst);
 static void msm_comm_generate_sys_error(struct msm_vidc_inst *inst);
 static void handle_session_error(enum hal_command_response cmd, void *data);
@@ -1929,6 +1942,7 @@ int buf_ref_get(struct msm_vidc_inst *inst, struct buffer_info *binfo)
 	cnt = atomic_read(&binfo->ref_count);
 	if (cnt > 2) {
 		dprintk(VIDC_DBG, "%s: invalid ref_cnt: %d\n", __func__, cnt);
+		atomic_dec(&binfo->ref_count);
 		cnt = -EINVAL;
 	}
 	if (cnt == 2)
