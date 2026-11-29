@@ -26,6 +26,8 @@
 #include <linux/slab.h>
 #include <linux/highmem.h>
 #include <linux/dma-mapping.h>
+#include <linux/moduleparam.h>
+#include <linux/atomic.h>
 #include "ion.h"
 #include "ion_priv.h"
 
@@ -164,11 +166,34 @@ int ion_heap_pages_zero(struct page *page, size_t size, pgprot_t pgprot)
 	return ion_heap_sglist_zero(&sg, 1, pgprot);
 }
 
+/* Pending includes destruction in flight; completion may recycle pages. */
+static atomic64_t stage8d_queued = ATOMIC64_INIT(0);
+static atomic64_t stage8d_pending = ATOMIC64_INIT(0);
+static atomic64_t stage8d_worker_done = ATOMIC64_INIT(0);
+static atomic64_t stage8d_drain_done = ATOMIC64_INIT(0);
+
+static int stage8d_ion_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE,
+		"queued_bytes=%lld pending_bytes=%lld worker_done_bytes=%lld drain_done_bytes=%lld\n",
+		(long long)atomic64_read(&stage8d_queued),
+		(long long)atomic64_read(&stage8d_pending),
+		(long long)atomic64_read(&stage8d_worker_done),
+		(long long)atomic64_read(&stage8d_drain_done));
+}
+static const struct kernel_param_ops stage8d_ion_ops = {
+	.get = stage8d_ion_get,
+};
+module_param_cb(stage8d_ion_stats, &stage8d_ion_ops, NULL, 0444);
+
 void ion_heap_freelist_add(struct ion_heap *heap, struct ion_buffer *buffer)
 {
 	spin_lock(&heap->free_lock);
-	list_add(&buffer->list, &heap->free_list);
+	/* FIFO: older released buffers cannot starve behind new releases. */
+	list_add_tail(&buffer->list, &heap->free_list);
 	heap->free_list_size += buffer->size;
+	atomic64_add(buffer->size, &stage8d_queued);
+	atomic64_add(buffer->size, &stage8d_pending);
 	spin_unlock(&heap->free_lock);
 	wake_up(&heap->waitqueue);
 }
@@ -198,6 +223,8 @@ static size_t _ion_heap_freelist_drain(struct ion_heap *heap, size_t size,
 		size = heap->free_list_size;
 
 	while (!list_empty(&heap->free_list)) {
+		size_t bytes;
+
 		if (total_drained >= size)
 			break;
 		buffer = list_first_entry(&heap->free_list, struct ion_buffer,
@@ -206,9 +233,12 @@ static size_t _ion_heap_freelist_drain(struct ion_heap *heap, size_t size,
 		heap->free_list_size -= buffer->size;
 		if (skip_pools)
 			buffer->private_flags |= ION_PRIV_FLAG_SHRINKER_FREE;
-		total_drained += buffer->size;
+		bytes = buffer->size;
+		total_drained += bytes;
 		spin_unlock(&heap->free_lock);
 		ion_buffer_destroy(buffer);
+		atomic64_add(bytes, &stage8d_drain_done);
+		atomic64_sub(bytes, &stage8d_pending);
 		spin_lock(&heap->free_lock);
 	}
 	spin_unlock(&heap->free_lock);
@@ -232,6 +262,7 @@ static int ion_heap_deferred_free(void *data)
 
 	while (true) {
 		struct ion_buffer *buffer;
+		size_t bytes;
 
 		wait_event_freezable(heap->waitqueue,
 				     ion_heap_freelist_size(heap) > 0);
@@ -245,8 +276,11 @@ static int ion_heap_deferred_free(void *data)
 					  list);
 		list_del(&buffer->list);
 		heap->free_list_size -= buffer->size;
+		bytes = buffer->size;
 		spin_unlock(&heap->free_lock);
 		ion_buffer_destroy(buffer);
+		atomic64_add(bytes, &stage8d_worker_done);
+		atomic64_sub(bytes, &stage8d_pending);
 	}
 
 	return 0;
@@ -254,7 +288,7 @@ static int ion_heap_deferred_free(void *data)
 
 int ion_heap_init_deferred_free(struct ion_heap *heap)
 {
-	struct sched_param param = { .sched_priority = 0 };
+
 
 	INIT_LIST_HEAD(&heap->free_list);
 	init_waitqueue_head(&heap->waitqueue);
@@ -265,7 +299,8 @@ int ion_heap_init_deferred_free(struct ion_heap *heap)
 		       __func__);
 		return PTR_ERR_OR_ZERO(heap->task);
 	}
-	sched_setscheduler(heap->task, SCHED_IDLE, &param);
+	/* kthread starts SCHED_NORMAL; retain low priority without SCHED_IDLE. */
+	set_user_nice(heap->task, 10);
 	return 0;
 }
 

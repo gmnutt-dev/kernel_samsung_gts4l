@@ -1,0 +1,6 @@
+id=tabs4_graphics_cache
+name=Tab S4 legacy graphics cache compatibility
+version=1.0
+versionCode=1
+author=Tab S4 kernel project
+description=Enable Android legacy Composer buffer-slot clearing fallback. Independent of kernel revision. Experimental SM-T830 only.
