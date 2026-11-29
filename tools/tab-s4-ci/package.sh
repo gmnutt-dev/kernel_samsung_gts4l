@@ -14,6 +14,6 @@ cp out-ci/arch/arm64/boot/Image.gz "$ak/Image.gz"
 cp "$ak/kernel.sha256" dist/kernel.sha256
 cp tools/tab-s4-ci/README.md dist/INSTALL.md
 printf 'AnyKernel3 %s\n' "$AK3_COMMIT" >> dist/build-manifest.txt
-(cd "$ak" && zip -qr "$root/dist/TabS4-Stage8B-SM-T830.zip" .)
-unzip -t dist/TabS4-Stage8B-SM-T830.zip
-(cd dist && sha256sum TabS4-Stage8B-SM-T830.zip > SHA256SUMS)
+(cd "$ak" && zip -qr "$root/dist/TabS4-Stage8C-SM-T830.zip" .)
+unzip -t dist/TabS4-Stage8C-SM-T830.zip
+(cd dist && sha256sum TabS4-Stage8C-SM-T830.zip > SHA256SUMS)

@@ -277,6 +277,24 @@ kgsl_mem_entry_create(void)
 
 	return entry;
 }
+/* A failed GPU unmap must not be treated as a safe backing-page free. */
+static atomic64_t stage8c_anon_unmap_blocked = ATOMIC64_INIT(0);
+static atomic64_t stage8c_ion_unmap_blocked = ATOMIC64_INIT(0);
+static atomic64_t stage8c_unmap_blocked_bytes = ATOMIC64_INIT(0);
+
+static int stage8c_kgsl_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE,
+		"anon_unmap_blocked=%lld ion_unmap_blocked=%lld blocked_bytes=%lld\n",
+		(long long)atomic64_read(&stage8c_anon_unmap_blocked),
+		(long long)atomic64_read(&stage8c_ion_unmap_blocked),
+		(long long)atomic64_read(&stage8c_unmap_blocked_bytes));
+}
+static const struct kernel_param_ops stage8c_kgsl_ops = {
+	.get = stage8c_kgsl_get,
+};
+module_param_cb(stage8c_kgsl_stats, &stage8c_kgsl_ops, NULL, 0444);
+
 #ifdef CONFIG_DMA_SHARED_BUFFER
 static void kgsl_destroy_ion(struct kgsl_memdesc *memdesc)
 {
@@ -284,8 +302,11 @@ static void kgsl_destroy_ion(struct kgsl_memdesc *memdesc)
 				struct kgsl_mem_entry, memdesc);
 	struct kgsl_dma_buf_meta *meta = entry->priv_data;
 
-	if (memdesc->priv & KGSL_MEMDESC_MAPPED)
+	if (memdesc->priv & KGSL_MEMDESC_MAPPED) {
+		atomic64_inc(&stage8c_ion_unmap_blocked);
+		atomic64_add(memdesc->size, &stage8c_unmap_blocked_bytes);
 		return;
+	}
 
 	if (meta != NULL) {
 		dma_buf_unmap_attachment(meta->attach, meta->table,
@@ -315,8 +336,11 @@ static void kgsl_destroy_anon(struct kgsl_memdesc *memdesc)
 	struct scatterlist *sg;
 	struct page *page;
 
-	if (memdesc->priv & KGSL_MEMDESC_MAPPED)
+	if (memdesc->priv & KGSL_MEMDESC_MAPPED) {
+		atomic64_inc(&stage8c_anon_unmap_blocked);
+		atomic64_add(memdesc->size, &stage8c_unmap_blocked_bytes);
 		return;
+	}
 
 	for_each_sg(memdesc->sgt->sgl, sg, memdesc->sgt->nents, i) {
 		page = sg_page(sg);

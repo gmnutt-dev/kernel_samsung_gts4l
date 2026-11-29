@@ -1,6 +1,6 @@
-### Tab S4 Stage 8B / SM-T830 only
+### Tab S4 Stage 8C / SM-T830 only
 properties() { '
-kernel.string=Tab S4 Stage 8B Vendor Memory Integrity (experimental)
+kernel.string=Tab S4 Stage 8C Vendor Memory Integrity (experimental)
 do.devicecheck=1
 do.modules=0
 do.systemless=0
@@ -28,7 +28,7 @@ split_boot;
 [ -s "$BOOTIMG" ] || abort "Boot dump missing.";
 [ -s "$SPLITIMG/ramdisk.cpio" ] || abort "Expected boot ramdisk not found.";
 [ -s "$SPLITIMG/kernel_dtb" ] || abort "Expected appended DTB not found.";
-backup="/sdcard/Download/TabS4-Stage8B-backup-$(date +%Y%m%d-%H%M%S)";
+backup="/sdcard/Download/TabS4-Stage8C-backup-$(date +%Y%m%d-%H%M%S)";
 mkdir "$backup" || abort "Cannot create backup directory.";
 cp "$BOOTIMG" "$backup/boot.img" || abort "Boot backup failed.";
 (cd "$backup" && sha256sum boot.img > boot.img.sha256 && sha256sum -c boot.img.sha256) || abort "Boot backup verification failed.";
