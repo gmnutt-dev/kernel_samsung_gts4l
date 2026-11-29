@@ -22,6 +22,8 @@
 #include <linux/errno.h>
 #include <linux/err.h>
 #include <linux/dma-mapping.h>
+#include <linux/moduleparam.h>
+#include <linux/atomic.h>
 #include <linux/msm_ion.h>
 
 #include <asm/cacheflush.h>
@@ -57,6 +59,30 @@ static int ion_cma_get_sgtable(struct device *dev, struct sg_table *sgt,
 	return 0;
 }
 
+static atomic64_t stage8c_cma_rollbacks = ATOMIC64_INIT(0);
+static atomic64_t stage8c_cma_rollback_bytes = ATOMIC64_INIT(0);
+
+static int stage8c_cma_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE, "rollbacks=%lld rollback_bytes=%lld\n",
+		(long long)atomic64_read(&stage8c_cma_rollbacks),
+		(long long)atomic64_read(&stage8c_cma_rollback_bytes));
+}
+
+static const struct kernel_param_ops stage8c_cma_ops = {
+	.get = stage8c_cma_get,
+};
+module_param_cb(stage8c_cma_stats, &stage8c_cma_ops, NULL, 0444);
+
+static void ion_cma_free_dma(struct device *dev, size_t len,
+		struct ion_cma_buffer_info *info)
+{
+	if (info->is_cached)
+		dma_free_nonconsistent(dev, len, info->cpu_addr, info->handle);
+	else
+		dma_free_writecombine(dev, len, info->cpu_addr, info->handle);
+}
+
 /* ION CMA heap operations functions */
 static int ion_cma_allocate(struct ion_heap *heap, struct ion_buffer *buffer,
 			    unsigned long len, unsigned long align,
@@ -64,12 +90,14 @@ static int ion_cma_allocate(struct ion_heap *heap, struct ion_buffer *buffer,
 {
 	struct device *dev = heap->priv;
 	struct ion_cma_buffer_info *info;
+	int ret = -ENOMEM;
 
 	info = kzalloc(sizeof(struct ion_cma_buffer_info), GFP_KERNEL);
 	if (!info)
 		return -ENOMEM;
 
-	if (!ION_IS_CACHED(flags))
+	info->is_cached = ION_IS_CACHED(flags);
+	if (!info->is_cached)
 		info->cpu_addr = dma_alloc_writecombine(dev, len,
 					&(info->handle), GFP_KERNEL);
 	else
@@ -83,20 +111,26 @@ static int ion_cma_allocate(struct ion_heap *heap, struct ion_buffer *buffer,
 
 	info->table = kmalloc(sizeof(struct sg_table), GFP_KERNEL);
 	if (!info->table)
-		goto err;
+		goto err_dma;
 
-	info->is_cached = ION_IS_CACHED(flags);
-
-	ion_cma_get_sgtable(dev,
+	ret = ion_cma_get_sgtable(dev,
 			info->table, info->cpu_addr, info->handle, len);
+	if (ret)
+		goto err_table;
 
 	/* keep this for memory release */
 	buffer->priv_virt = info;
 	return 0;
 
+err_table:
+	kfree(info->table);
+err_dma:
+	ion_cma_free_dma(dev, len, info);
+	atomic64_inc(&stage8c_cma_rollbacks);
+	atomic64_add(len, &stage8c_cma_rollback_bytes);
 err:
 	kfree(info);
-	return -ENOMEM;
+	return ret;
 }
 
 static void ion_cma_free(struct ion_buffer *buffer)
@@ -105,7 +139,7 @@ static void ion_cma_free(struct ion_buffer *buffer)
 	struct ion_cma_buffer_info *info = buffer->priv_virt;
 
 	/* release memory */
-	dma_free_coherent(dev, buffer->size, info->cpu_addr, info->handle);
+	ion_cma_free_dma(dev, buffer->size, info);
 	sg_free_table(info->table);
 	/* release sg table */
 	kfree(info->table);

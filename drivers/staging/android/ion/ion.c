@@ -1216,7 +1216,13 @@ static struct sg_table *ion_dupe_sg_table(struct sg_table *orig_table)
 
 	sg_orig = orig_table->sgl;
 	for_each_sg(table->sgl, sg, table->nents, i) {
-		memcpy(sg, sg_orig, sizeof(*sg));
+		/* Keep the destination's own SG chain/end markers. */
+		sg_set_page(sg, sg_page(sg_orig), sg_orig->length,
+				sg_orig->offset);
+		sg_dma_address(sg) = sg_dma_address(sg_orig);
+#ifdef CONFIG_NEED_SG_DMA_LENGTH
+		sg_dma_len(sg) = sg_dma_len(sg_orig);
+#endif
 		sg_orig = sg_next(sg_orig);
 	}
 	return table;

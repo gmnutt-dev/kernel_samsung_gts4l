@@ -4499,6 +4499,19 @@ struct sync_fence *mdss_fb_sync_get_fence(struct sw_sync_timeline *timeline,
 	return fence;
 }
 
+static atomic64_t stage8c_release_only_fences = ATOMIC64_INIT(0);
+
+static int stage8c_mdss_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE, "release_only_fences=%lld\n",
+		(long long)atomic64_read(&stage8c_release_only_fences));
+}
+
+static const struct kernel_param_ops stage8c_mdss_ops = {
+	.get = stage8c_mdss_get,
+};
+module_param_cb(stage8c_mdss_stats, &stage8c_mdss_ops, NULL, 0444);
+
 static int mdss_fb_handle_buf_sync_ioctl(struct msm_sync_pt_data *sync_pt_data,
 				 struct mdp_buf_sync *buf_sync)
 {
@@ -4570,8 +4583,12 @@ static int mdss_fb_handle_buf_sync_ioctl(struct msm_sync_pt_data *sync_pt_data,
 		goto buf_sync_err_3;
 	}
 
-	if (!(buf_sync->flags & MDP_BUF_SYNC_FLAG_RETIRE_FENCE))
+	if (!(buf_sync->flags & MDP_BUF_SYNC_FLAG_RETIRE_FENCE)) {
+		/* Transfer ownership even when no retire fence is requested. */
+		sync_fence_install(rel_fence, rel_fen_fd);
+		atomic64_inc(&stage8c_release_only_fences);
 		goto skip_retire_fence;
+	}
 
 	if (sync_pt_data->get_retire_fence)
 		retire_fence = sync_pt_data->get_retire_fence(sync_pt_data);
@@ -4587,7 +4604,7 @@ static int mdss_fb_handle_buf_sync_ioctl(struct msm_sync_pt_data *sync_pt_data,
 	if (IS_ERR_OR_NULL(retire_fence)) {
 		pr_err("%s: unable to retrieve retire fence\n",
 				sync_pt_data->fence_name);
-		ret = retire_fence ? PTR_ERR(rel_fence) : -ENOMEM;
+		ret = retire_fence ? PTR_ERR(retire_fence) : -ENOMEM;
 		goto buf_sync_err_3;
 	}
 	retire_fen_fd = get_unused_fd_flags(0);
