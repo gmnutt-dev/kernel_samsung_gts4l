@@ -4499,12 +4499,13 @@ struct sync_fence *mdss_fb_sync_get_fence(struct sw_sync_timeline *timeline,
 	return fence;
 }
 
-static atomic64_t stage8c_release_only_fences = ATOMIC64_INIT(0);
+static atomic64_t stage8cr1_release_only_requests = ATOMIC64_INIT(0);
 
 static int stage8c_mdss_get(char *buf, const struct kernel_param *kp)
 {
-	return scnprintf(buf, PAGE_SIZE, "release_only_fences=%lld\n",
-		(long long)atomic64_read(&stage8c_release_only_fences));
+	return scnprintf(buf, PAGE_SIZE,
+		"release_only_fences=0 release_only_requests=%lld\n",
+		(long long)atomic64_read(&stage8cr1_release_only_requests));
 }
 
 static const struct kernel_param_ops stage8c_mdss_ops = {
@@ -4584,9 +4585,10 @@ static int mdss_fb_handle_buf_sync_ioctl(struct msm_sync_pt_data *sync_pt_data,
 	}
 
 	if (!(buf_sync->flags & MDP_BUF_SYNC_FLAG_RETIRE_FENCE)) {
-		/* Transfer ownership even when no retire fence is requested. */
-		sync_fence_install(rel_fence, rel_fen_fd);
-		atomic64_inc(&stage8c_release_only_fences);
+		/* R1 isolation: restore Stage 8B behavior, including the
+		 * unresolved fence/descriptor leak. Count requests only.
+		 */
+		atomic64_inc(&stage8cr1_release_only_requests);
 		goto skip_retire_fence;
 	}
 
