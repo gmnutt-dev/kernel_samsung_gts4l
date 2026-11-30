@@ -11,6 +11,8 @@
 #include <linux/list.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/moduleparam.h>
+#include <linux/atomic.h>
 #include <linux/rtmutex.h>
 #include <linux/rbtree.h>
 #include <linux/seq_file.h>
@@ -1003,6 +1005,27 @@ void binder_alloc_vma_close(struct binder_alloc *alloc)
  * Called from list_lru_walk() in binder_shrink_scan() to free
  * up pages when the system is under memory pressure.
  */
+static atomic64_t stage8e_binder_pages_freed = ATOMIC64_INIT(0);
+static atomic64_t stage8e_binder_invalid_vma = ATOMIC64_INIT(0);
+static atomic64_t stage8e_binder_alloc_busy = ATOMIC64_INIT(0);
+static atomic64_t stage8e_binder_mmap_busy = ATOMIC64_INIT(0);
+static atomic64_t stage8e_binder_mm_dead = ATOMIC64_INIT(0);
+
+static int stage8e_binder_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE,
+		"pages_freed=%lld invalid_vma=%lld alloc_busy=%lld mmap_busy=%lld mm_dead=%lld\n",
+		(long long)atomic64_read(&stage8e_binder_pages_freed),
+		(long long)atomic64_read(&stage8e_binder_invalid_vma),
+		(long long)atomic64_read(&stage8e_binder_alloc_busy),
+		(long long)atomic64_read(&stage8e_binder_mmap_busy),
+		(long long)atomic64_read(&stage8e_binder_mm_dead));
+}
+static const struct kernel_param_ops stage8e_binder_ops = {
+	.get = stage8e_binder_get,
+};
+module_param_cb(stage8e_binder_stats, &stage8e_binder_ops, NULL, 0444);
+
 enum lru_status binder_alloc_free_page(struct list_head *item,
 				       struct list_lru_one *lru,
 				       spinlock_t *lock,
@@ -1019,8 +1042,10 @@ enum lru_status binder_alloc_free_page(struct list_head *item,
 	struct vm_area_struct *vma;
 
 	alloc = page->alloc;
-	if (!mutex_trylock(&alloc->mutex))
+	if (!mutex_trylock(&alloc->mutex)) {
+		atomic64_inc(&stage8e_binder_alloc_busy);
 		goto err_get_alloc_mutex_failed;
+	}
 
 	if (!page->page_ptr)
 		goto err_page_already_freed;
@@ -1029,10 +1054,14 @@ enum lru_status binder_alloc_free_page(struct list_head *item,
 	page_addr = (uintptr_t)alloc->buffer + index * PAGE_SIZE;
 
 	mm = alloc->vma_vm_mm;
-	if (!mmget_not_zero(mm))
+	if (!mmget_not_zero(mm)) {
+		atomic64_inc(&stage8e_binder_mm_dead);
 		goto err_mmget;
-	if (!down_write_trylock(&mm->mmap_sem))
+	}
+	if (!down_write_trylock(&mm->mmap_sem)) {
+		atomic64_inc(&stage8e_binder_mmap_busy);
 		goto err_down_write_mmap_sem_failed;
+	}
 	vma = find_vma(mm, page_addr);
 	if (vma && vma != binder_alloc_get_vma(alloc))
 		goto err_invalid_vma;
@@ -1048,12 +1077,14 @@ enum lru_status binder_alloc_free_page(struct list_head *item,
 		trace_binder_unmap_user_end(alloc, index);
 	}
 	up_write(&mm->mmap_sem);
-	mmput(mm);
+	/* Never run final mm teardown under the allocator mutex in reclaim. */
+	mmput_async(mm);
 
 	trace_binder_unmap_kernel_start(alloc, index);
 
 	__free_page(page->page_ptr);
 	page->page_ptr = NULL;
+	atomic64_inc(&stage8e_binder_pages_freed);
 
 	trace_binder_unmap_kernel_end(alloc, index);
 
@@ -1062,7 +1093,8 @@ enum lru_status binder_alloc_free_page(struct list_head *item,
 	return LRU_REMOVED_RETRY;
 
 err_invalid_vma:
-	up_read(&mm->mmap_sem);
+	atomic64_inc(&stage8e_binder_invalid_vma);
+	up_write(&mm->mmap_sem);
 err_down_write_mmap_sem_failed:
 	mmput_async(mm);
 err_mmget:

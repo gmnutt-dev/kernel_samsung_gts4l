@@ -32,6 +32,8 @@
 #include <linux/bitops.h>
 #include <linux/mutex.h>
 #include <linux/shmem_fs.h>
+#include <linux/moduleparam.h>
+#include <linux/atomic.h>
 #include "ashmem.h"
 
 #define ASHMEM_NAME_PREFIX "dev/ashmem/"
@@ -457,34 +459,69 @@ out:
  * chunks of ashmem regions LRU-wise one-at-a-time until we hit 'nr_to_scan'
  * pages freed.
  */
+static atomic64_t stage8e_ashmem_scanned_pages = ATOMIC64_INIT(0);
+static atomic64_t stage8e_ashmem_purged_pages = ATOMIC64_INIT(0);
+static atomic64_t stage8e_ashmem_failed_ranges = ATOMIC64_INIT(0);
+static atomic64_t stage8e_ashmem_busy = ATOMIC64_INIT(0);
+
+static int stage8e_ashmem_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE,
+		"scanned_pages=%lld purged_pages=%lld failed_ranges=%lld busy=%lld\n",
+		(long long)atomic64_read(&stage8e_ashmem_scanned_pages),
+		(long long)atomic64_read(&stage8e_ashmem_purged_pages),
+		(long long)atomic64_read(&stage8e_ashmem_failed_ranges),
+		(long long)atomic64_read(&stage8e_ashmem_busy));
+}
+static const struct kernel_param_ops stage8e_ashmem_ops = {
+	.get = stage8e_ashmem_get,
+};
+module_param_cb(stage8e_ashmem_stats, &stage8e_ashmem_ops, NULL, 0444);
+
 static unsigned long
 ashmem_shrink_scan(struct shrinker *shrink, struct shrink_control *sc)
 {
 	struct ashmem_range *range, *next;
-	unsigned long freed = 0;
+	unsigned long freed = 0, scanned = 0;
+
+	if (!sc->nr_to_scan)
+		return 0;
 
 	/* We might recurse into filesystem code, so bail out if necessary */
 	if (!(sc->gfp_mask & __GFP_FS))
 		return SHRINK_STOP;
 
-	if (!mutex_trylock(&ashmem_mutex))
-		return -1;
+	if (!mutex_trylock(&ashmem_mutex)) {
+		atomic64_inc(&stage8e_ashmem_busy);
+		return SHRINK_STOP;
+	}
 
 	list_for_each_entry_safe(range, next, &ashmem_lru_list, lru) {
 		loff_t start = range->pgstart * PAGE_SIZE;
 		loff_t end = (range->pgend + 1) * PAGE_SIZE;
 
-		range->asma->file->f_op->fallocate(range->asma->file,
+		unsigned long pages = range_size(range);
+		int ret;
+
+		ret = range->asma->file->f_op->fallocate(range->asma->file,
 				FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
 				start, end - start);
-		range->purged = ASHMEM_WAS_PURGED;
-		lru_del(range);
-
-		freed += range_size(range);
-		if (--sc->nr_to_scan <= 0)
+		/* A failed punch must remain eligible for a later retry. */
+		if (!ret) {
+			range->purged = ASHMEM_WAS_PURGED;
+			lru_del(range);
+			freed += pages;
+		} else {
+			atomic64_inc(&stage8e_ashmem_failed_ranges);
+		}
+		/* The budget is pages, not ranges. One range may exceed it. */
+		scanned += pages;
+		if (scanned >= sc->nr_to_scan)
 			break;
 	}
 	mutex_unlock(&ashmem_mutex);
+	atomic64_add(scanned, &stage8e_ashmem_scanned_pages);
+	atomic64_add(freed, &stage8e_ashmem_purged_pages);
 	return freed;
 }
 

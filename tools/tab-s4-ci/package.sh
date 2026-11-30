@@ -15,6 +15,6 @@ cp "$ak/kernel.sha256" dist/kernel.sha256
 cp tools/tab-s4-ci/README.md dist/INSTALL.md
 cp tools/tab-s4-ci/STAGE8C-R1.md dist/STAGE8C-R1.md
 printf 'AnyKernel3 %s\n' "$AK3_COMMIT" >> dist/build-manifest.txt
-(cd "$ak" && zip -qr "$root/dist/TabS4-Stage8C-R1-SM-T830.zip" .)
-unzip -t dist/TabS4-Stage8C-R1-SM-T830.zip
-(cd dist && sha256sum TabS4-Stage8C-R1-SM-T830.zip > SHA256SUMS)
+(cd "$ak" && zip -qr "$root/dist/TabS4-Stage8E-SM-T830.zip" .)
+unzip -t dist/TabS4-Stage8E-SM-T830.zip
+(cd dist && sha256sum TabS4-Stage8E-SM-T830.zip > SHA256SUMS)

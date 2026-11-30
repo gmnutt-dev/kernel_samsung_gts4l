@@ -390,6 +390,36 @@ module_param(blimit, long, 0444);
 module_param(qhimark, long, 0444);
 module_param(qlowmark, long, 0444);
 
+/* Read existing counters only. Include offline possible CPUs; no callback
+ * traversal, locks, or changes to grace periods. A snapshot is approximate.
+ */
+static int stage8e_rcu_get(char *buf, const struct kernel_param *kp)
+{
+	struct rcu_state *rsp;
+	struct rcu_data *rdp;
+	long regular = 0, nocb = 0, orphan = 0, lazy = 0;
+	int cpu;
+
+	for_each_rcu_flavor(rsp) {
+		orphan += READ_ONCE(rsp->qlen);
+		for_each_possible_cpu(cpu) {
+			rdp = per_cpu_ptr(rsp->rda, cpu);
+			regular += READ_ONCE(rdp->qlen);
+#ifdef CONFIG_RCU_NOCB_CPU
+			nocb += atomic_long_read(&rdp->nocb_q_count);
+			lazy += atomic_long_read(&rdp->nocb_q_count_lazy);
+#endif
+		}
+	}
+	return scnprintf(buf, PAGE_SIZE,
+		"regular_callbacks=%ld nocb_callbacks=%ld orphan_callbacks=%ld nocb_lazy=%ld\n",
+		regular, nocb, orphan, lazy);
+}
+static const struct kernel_param_ops stage8e_rcu_ops = {
+	.get = stage8e_rcu_get,
+};
+module_param_cb(stage8e_rcu_stats, &stage8e_rcu_ops, NULL, 0444);
+
 static ulong jiffies_till_first_fqs = ULONG_MAX;
 static ulong jiffies_till_next_fqs = ULONG_MAX;
 

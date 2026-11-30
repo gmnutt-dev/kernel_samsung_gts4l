@@ -1,10 +1,10 @@
-# Stage 8C-R1 local installation (experimental)
+# Stage 8E local installation (experimental)
 
 SM-T830 only. The CI workflow uses gts4lwifi_defconfig and Linaro GCC 6.5.0. It packages the bare Image.gz, not Image.gz-dtb, to preserve the existing device tree and ramdisk. No vendor module changes or AVB partition changes are intended. The AnyKernel3 revision is pinned; the toolchain download SHA-256 is recorded, not independently pinned.
 
 ## Build and download
 
-Open the GitHub Actions tab, select Tab S4 experimental kernel, and select a successful run on the Stage 8 branch. Download its artifact and extract the OUTER archive. Verify the inner TabS4-Stage8C-R1-SM-T830.zip against SHA256SUMS. The outer archive is not flashable.
+Open the GitHub Actions tab, select Tab S4 experimental kernel, and select a successful run on the Stage 8 branch. Download its artifact and extract the OUTER archive. Verify the inner TabS4-Stage8E-SM-T830.zip against SHA256SUMS. The outer archive is not flashable.
 
 ## Installation
 
@@ -21,4 +21,4 @@ If the kernel will not boot, restore the original boot image using a previously 
 
 The workflow creates CI artifacts, not a signed production release. A successful compile is not a native device test.
 
-R1 is a regression isolation build from Stage 8C, not Stage 8D. See STAGE8C-R1.md. Leave the graphics compatibility override disabled for the comparison.
+8E is based on 8C-R1, not Stage 8D. See STAGE8C-R1.md. Leave the graphics compatibility override disabled for the comparison.

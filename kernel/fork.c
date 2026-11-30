@@ -16,6 +16,8 @@
 #include <linux/init.h>
 #include <linux/unistd.h>
 #include <linux/module.h>
+#include <linux/moduleparam.h>
+#include <linux/atomic.h>
 #include <linux/vmalloc.h>
 #include <linux/completion.h>
 #include <linux/personality.h>
@@ -224,11 +226,36 @@ struct kmem_cache *vm_area_cachep;
 /* SLAB cache for mm_struct structures (tsk->mm) */
 static struct kmem_cache *mm_cachep;
 
+static atomic64_t stage8e_task_stack_allocs = ATOMIC64_INIT(0);
+static atomic64_t stage8e_task_stack_frees = ATOMIC64_INIT(0);
+static atomic64_t stage8e_task_final_puts = ATOMIC64_INIT(0);
+static atomic64_t stage8e_task_async_mm_queued = ATOMIC64_INIT(0);
+static atomic64_t stage8e_task_async_mm_done = ATOMIC64_INIT(0);
+
+static int stage8e_task_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE,
+		"stack_allocs=%lld stack_frees=%lld final_puts=%lld async_mm_queued=%lld async_mm_done=%lld\n",
+		(long long)atomic64_read(&stage8e_task_stack_allocs),
+		(long long)atomic64_read(&stage8e_task_stack_frees),
+		(long long)atomic64_read(&stage8e_task_final_puts),
+		(long long)atomic64_read(&stage8e_task_async_mm_queued),
+		(long long)atomic64_read(&stage8e_task_async_mm_done));
+}
+static const struct kernel_param_ops stage8e_task_ops = {
+	.get = stage8e_task_get,
+};
+module_param_cb(stage8e_task_stats, &stage8e_task_ops, NULL, 0444);
+
 static void account_kernel_stack(unsigned long *stack, int account)
 {
 	struct zone *zone = page_zone(virt_to_page(stack));
 
 	mod_zone_page_state(zone, NR_KERNEL_STACK, account);
+	if (account > 0)
+		atomic64_inc(&stage8e_task_stack_allocs);
+	else
+		atomic64_inc(&stage8e_task_stack_frees);
 }
 
 void free_task(struct task_struct *tsk)
@@ -263,6 +290,7 @@ void __put_task_struct(struct task_struct *tsk)
 	WARN_ON(!tsk->exit_state);
 	WARN_ON(atomic_read(&tsk->usage));
 	WARN_ON(tsk == current);
+	atomic64_inc(&stage8e_task_final_puts);
 
 	cgroup_free(tsk);
 	task_numa_free(tsk, true);
@@ -767,11 +795,13 @@ static void mmput_async_fn(struct work_struct *work)
 {
 	struct mm_struct *mm = container_of(work, struct mm_struct, async_put_work);
 	__mmput(mm);
+	atomic64_inc(&stage8e_task_async_mm_done);
 }
 
 void mmput_async(struct mm_struct *mm)
 {
 	if (atomic_dec_and_test(&mm->mm_users)) {
+		atomic64_inc(&stage8e_task_async_mm_queued);
 		INIT_WORK(&mm->async_put_work, mmput_async_fn);
 		schedule_work(&mm->async_put_work);
 	}
