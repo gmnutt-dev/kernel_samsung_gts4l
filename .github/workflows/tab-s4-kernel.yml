@@ -5,6 +5,7 @@ on:
       - 'experiment/stage8-vendor-memory-integrity'
       - 'experiment/stage8c-r1-mdss-isolation'
       - 'experiment/stage8e-resource-lifecycle'
+      - 'experiment/stage8f-memory-accounting'
     paths:
       - '.github/workflows/tab-s4-kernel.yml'
       - 'tools/tab-s4-ci/**'
@@ -44,7 +45,7 @@ jobs:
       - name: Upload experimental installation bundle
         uses: actions/upload-artifact@v4
         with:
-          name: TabS4-Stage8E-SM-T830-${{ github.sha }}
+          name: TabS4-Stage8F-SM-T830-${{ github.sha }}
           path: dist/
           if-no-files-found: error
           retention-days: 30

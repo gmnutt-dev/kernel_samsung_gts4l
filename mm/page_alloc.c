@@ -28,6 +28,7 @@
 #include <linux/kmemcheck.h>
 #include <linux/kasan.h>
 #include <linux/module.h>
+#include <linux/moduleparam.h>
 #include <linux/suspend.h>
 #include <linux/pagevec.h>
 #include <linux/blkdev.h>
@@ -3926,6 +3927,47 @@ long si_mem_available(void)
 	return available;
 }
 EXPORT_SYMBOL_GPL(si_mem_available);
+
+/* Independent accounting view; do not alter si_mem_available or LMKD ABI. */
+static int stage8f_mem_get(char *buf, const struct kernel_param *kp)
+{
+	struct zone *zone;
+	unsigned long free = global_page_state(NR_FREE_PAGES);
+	unsigned long file = global_page_state(NR_ACTIVE_FILE) +
+		global_page_state(NR_INACTIVE_FILE);
+	unsigned long slab = global_page_state(NR_SLAB_RECLAIMABLE);
+	unsigned long indirect = global_page_state(NR_INDIRECTLY_RECLAIMABLE_BYTES);
+	unsigned long cma = 0, highatomic = 0, low = 0;
+	unsigned long reserves = READ_ONCE(totalreserve_pages);
+	unsigned long managed = 0;
+	long base, reported, conservative, immediate;
+
+	for_each_populated_zone(zone) {
+		low += low_wmark_pages(zone);
+		highatomic += READ_ONCE(zone->nr_reserved_highatomic);
+		managed += READ_ONCE(zone->managed_pages);
+	}
+#ifdef CONFIG_CMA
+	cma = global_page_state(NR_FREE_CMA_PAGES);
+#endif
+	base = (long)free - (long)reserves +
+		(long)(file - min(file / 2, low)) +
+		(long)(slab - min(slab / 2, low));
+	reported = max(0L, base + (long)(indirect >> PAGE_SHIFT));
+	conservative = max(0L, base - (long)cma - (long)highatomic);
+	immediate = max(0L, (long)free - (long)reserves -
+		(long)cma - (long)highatomic);
+
+	return scnprintf(buf, PAGE_SIZE,
+		"page_size=%lu totalram_pages=%lu managed_pages=%lu free_pages=%lu reserve_pages=%lu low_pages=%lu file_pages=%lu slab_pages=%lu indirect_bytes=%lu cma_free_pages=%lu highatomic_pages=%lu estimated_available_pages=%ld conservative_pages=%ld immediate_pages=%ld\n",
+		PAGE_SIZE, totalram_pages(), managed, free, reserves, low,
+		file, slab, indirect, cma, highatomic, reported,
+		conservative, immediate);
+}
+static const struct kernel_param_ops stage8f_mem_ops = {
+	.get = stage8f_mem_get,
+};
+module_param_cb(stage8f_mem_stats, &stage8f_mem_ops, NULL, 0444);
 
 void si_meminfo(struct sysinfo *val)
 {

@@ -30,6 +30,33 @@
 #include <linux/dma-mapping.h>
 #include <trace/events/kmem.h>
 #include <soc/qcom/secure_buffer.h>
+#include <linux/moduleparam.h>
+#include <linux/atomic.h>
+
+static atomic64_t stage8f_ion_scan_calls = ATOMIC64_INIT(0);
+static atomic64_t stage8f_ion_requested_pages = ATOMIC64_INIT(0);
+static atomic64_t stage8f_ion_returned_pages = ATOMIC64_INIT(0);
+static atomic64_t stage8f_ion_secure_pool_failed_pages = ATOMIC64_INIT(0);
+static atomic64_t stage8f_ion_secure_buffer_failed_bytes = ATOMIC64_INIT(0);
+static atomic64_t stage8f_ion_secure_sg_alloc_failures = ATOMIC64_INIT(0);
+
+static int stage8f_ion_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE,
+		"scan_calls=%lld requested_pages=%lld returned_pages=%lld secure_pool_failed_pages=%lld secure_buffer_failed_bytes=%lld secure_sg_alloc_failures=%lld\n",
+		(long long)atomic64_read(&stage8f_ion_scan_calls),
+		(long long)atomic64_read(&stage8f_ion_requested_pages),
+		(long long)atomic64_read(&stage8f_ion_returned_pages),
+		(long long)atomic64_read(&stage8f_ion_secure_pool_failed_pages),
+		(long long)atomic64_read(&stage8f_ion_secure_buffer_failed_bytes),
+		(long long)atomic64_read(&stage8f_ion_secure_sg_alloc_failures));
+}
+static const struct kernel_param_ops stage8f_ion_ops = {
+	.get = stage8f_ion_get,
+};
+module_param_cb(stage8f_ion_stats, &stage8f_ion_ops, NULL, 0444);
+
+
 
 static gfp_t high_order_gfp_flags = (GFP_HIGHUSER | __GFP_NOWARN |
 				     __GFP_NORETRY)
@@ -533,8 +560,10 @@ void ion_system_heap_free(struct ion_buffer *buffer)
 		if (vmid < 0)
 			msm_ion_heap_sg_table_zero(dev, table, buffer->size);
 	} else if (vmid > 0) {
-		if (ion_system_secure_heap_unassign_sg(table, vmid))
+		if (ion_system_secure_heap_unassign_sg(table, vmid)) {
+			atomic64_add(buffer->size, &stage8f_ion_secure_buffer_failed_bytes);
 			return;
+		}
 	}
 
 	for_each_sg(table->sgl, sg, table->nents, i)
@@ -603,6 +632,7 @@ static int ion_secure_page_pool_shrink(
 	return freed;
 
 out1:
+	atomic64_inc(&stage8f_ion_secure_sg_alloc_failures);
 	/* Restore pages to secure pool */
 	list_for_each_entry_safe(page, tmp, &pages, lru) {
 		list_del(&page->lru);
@@ -614,6 +644,7 @@ out2:
 	 * The security state of the pages is unknown after a failure;
 	 * They can neither be added back to the secure pool nor buddy system.
 	 */
+	atomic64_add(freed, &stage8f_ion_secure_pool_failed_pages);
 	sg_free_table(&sgt);
 	return 0;
 }
@@ -622,40 +653,36 @@ static int ion_system_heap_shrink(struct ion_heap *heap, gfp_t gfp_mask,
 					int nr_to_scan)
 {
 	struct ion_system_heap *sys_heap;
-	int nr_total = 0;
-	int i, j, nr_freed = 0;
-	int only_scan = 0;
-	struct ion_page_pool *pool;
+	int nr_total = 0, i, j;
+	bool count_only = !nr_to_scan;
 
 	sys_heap = container_of(heap, struct ion_system_heap, heap);
-
-	if (!nr_to_scan)
-		only_scan = 1;
-
-	for (i = 0; i < num_orders; i++) {
-		nr_freed = 0;
-
-		for (j = 0; j < VMID_LAST; j++) {
-			if (is_secure_vmid_valid(j))
-				nr_freed += ion_secure_page_pool_shrink(
-						sys_heap, j, i, nr_to_scan);
-		}
-
-		pool = sys_heap->uncached_pools[i];
-		nr_freed += ion_page_pool_shrink(pool, gfp_mask, nr_to_scan);
-
-		pool = sys_heap->cached_pools[i];
-		nr_freed += ion_page_pool_shrink(pool, gfp_mask, nr_to_scan);
-		nr_total += nr_freed;
-
-		if (!only_scan) {
-			nr_to_scan -= nr_freed;
-			/* shrink completed */
-			if (nr_to_scan <= 0)
-				break;
-		}
+	if (!count_only) {
+		atomic64_inc(&stage8f_ion_scan_calls);
+		atomic64_add(nr_to_scan, &stage8f_ion_requested_pages);
 	}
 
+	for (i = 0; i < num_orders; i++) {
+		for (j = 0; j < VMID_LAST; j++) {
+			if (!is_secure_vmid_valid(j))
+				continue;
+			if (!count_only && nr_total >= nr_to_scan)
+				goto done;
+			nr_total += ion_secure_page_pool_shrink(sys_heap, j, i,
+				count_only ? 0 : nr_to_scan - nr_total);
+		}
+		if (!count_only && nr_total >= nr_to_scan)
+			goto done;
+		nr_total += ion_page_pool_shrink(sys_heap->uncached_pools[i],
+			gfp_mask, count_only ? 0 : nr_to_scan - nr_total);
+		if (!count_only && nr_total >= nr_to_scan)
+			goto done;
+		nr_total += ion_page_pool_shrink(sys_heap->cached_pools[i],
+			gfp_mask, count_only ? 0 : nr_to_scan - nr_total);
+	}
+done:
+	if (!count_only)
+		atomic64_add(nr_total, &stage8f_ion_returned_pages);
 	return nr_total;
 }
 

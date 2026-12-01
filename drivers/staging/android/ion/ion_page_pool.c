@@ -23,7 +23,30 @@
 #include <linux/slab.h>
 #include <linux/swap.h>
 #include <linux/vmalloc.h>
+#include <linux/moduleparam.h>
+#include <linux/atomic.h>
 #include "ion_priv.h"
+
+static atomic64_t stage8f_pool_added_pages = ATOMIC64_INIT(0);
+static atomic64_t stage8f_pool_removed_pages = ATOMIC64_INIT(0);
+static atomic64_t stage8f_pool_resident_pages = ATOMIC64_INIT(0);
+static atomic64_t stage8f_pool_shrink_freed_pages = ATOMIC64_INIT(0);
+static atomic64_t stage8f_pool_destroy_nonempty_pages = ATOMIC64_INIT(0);
+
+static int stage8f_pool_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE,
+		"added_pages=%lld removed_pages=%lld resident_pages=%lld shrink_freed_pages=%lld destroy_nonempty_pages=%lld\n",
+		(long long)atomic64_read(&stage8f_pool_added_pages),
+		(long long)atomic64_read(&stage8f_pool_removed_pages),
+		(long long)atomic64_read(&stage8f_pool_resident_pages),
+		(long long)atomic64_read(&stage8f_pool_shrink_freed_pages),
+		(long long)atomic64_read(&stage8f_pool_destroy_nonempty_pages));
+}
+static const struct kernel_param_ops stage8f_pool_ops = {
+	.get = stage8f_pool_get,
+};
+module_param_cb(stage8f_pool_stats, &stage8f_pool_ops, NULL, 0444);
 
 static void *ion_page_pool_alloc_pages(struct ion_page_pool *pool)
 {
@@ -67,6 +90,8 @@ static int ion_page_pool_add(struct ion_page_pool *pool, struct page *page)
 
 	mod_zone_page_state(page_zone(page), NR_INDIRECTLY_RECLAIMABLE_BYTES,
 			    (1 << (PAGE_SHIFT + pool->order)));
+	atomic64_add(1UL << pool->order, &stage8f_pool_added_pages);
+	atomic64_add(1UL << pool->order, &stage8f_pool_resident_pages);
 	mutex_unlock(&pool->mutex);
 	return 0;
 }
@@ -88,6 +113,8 @@ struct page *ion_page_pool_remove(struct ion_page_pool *pool, bool high)
 	list_del(&page->lru);
 	mod_zone_page_state(page_zone(page), NR_INDIRECTLY_RECLAIMABLE_BYTES,
 			    -(1 << (PAGE_SHIFT + pool->order)));
+	atomic64_add(1UL << pool->order, &stage8f_pool_removed_pages);
+	atomic64_sub(1UL << pool->order, &stage8f_pool_resident_pages);
 	return page;
 }
 
@@ -206,6 +233,7 @@ int ion_page_pool_shrink(struct ion_page_pool *pool, gfp_t gfp_mask,
 		mutex_unlock(&pool->mutex);
 		ion_page_pool_free_pages(pool, page);
 		freed += (1 << pool->order);
+		atomic64_add(1UL << pool->order, &stage8f_pool_shrink_freed_pages);
 	}
 
 	return freed;
@@ -233,6 +261,9 @@ struct ion_page_pool *ion_page_pool_create(struct device *dev, gfp_t gfp_mask,
 
 void ion_page_pool_destroy(struct ion_page_pool *pool)
 {
+	/* Record abandoned pool pages; do not change secure ownership here. */
+	atomic64_add(ion_page_pool_total(pool, true),
+			&stage8f_pool_destroy_nonempty_pages);
 	kfree(pool);
 }
 
