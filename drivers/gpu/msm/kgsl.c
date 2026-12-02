@@ -273,10 +273,45 @@ kgsl_mem_entry_create(void)
 		/* put this ref in the caller functions after init */
 		kref_get(&entry->refcount);
 		atomic_set(&entry->map_count, 0);
+		INIT_LIST_HEAD(&entry->stage8g_quarantine);
+		spin_lock_init(&entry->stage8g_fence_lock);
 	}
 
 	return entry;
 }
+/* Quarantine is intentionally not reclaimed until a safe domain recovery
+ * protocol exists. Retain the complete allocation and its process reference.
+ * Never retry a possibly partial IOMMU unmap blindly.
+ */
+static LIST_HEAD(stage8g_quarantined_entries);
+static DEFINE_SPINLOCK(stage8g_quarantine_lock);
+static atomic64_t stage8g_quarantine_objects = ATOMIC64_INIT(0);
+static atomic64_t stage8g_quarantine_bytes = ATOMIC64_INIT(0);
+static atomic64_t stage8g_pending_fences = ATOMIC64_INIT(0);
+static atomic64_t stage8g_pending_fence_bytes = ATOMIC64_INIT(0);
+static atomic64_t stage8g_contexts = ATOMIC64_INIT(0);
+static atomic64_t stage8g_detached_contexts = ATOMIC64_INIT(0);
+static atomic64_t stage8g_processes = ATOMIC64_INIT(0);
+static atomic64_t stage8g_closed_processes = ATOMIC64_INIT(0);
+
+static int stage8g_kgsl_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE,
+		"quarantine_objects=%lld quarantine_bytes=%lld pending_fences=%lld pending_fence_bytes=%lld live_contexts=%lld detached_contexts=%lld live_processes=%lld closed_processes=%lld\n",
+		(long long)atomic64_read(&stage8g_quarantine_objects),
+		(long long)atomic64_read(&stage8g_quarantine_bytes),
+		(long long)atomic64_read(&stage8g_pending_fences),
+		(long long)atomic64_read(&stage8g_pending_fence_bytes),
+		(long long)atomic64_read(&stage8g_contexts),
+		(long long)atomic64_read(&stage8g_detached_contexts),
+		(long long)atomic64_read(&stage8g_processes),
+		(long long)atomic64_read(&stage8g_closed_processes));
+}
+static const struct kernel_param_ops stage8g_kgsl_ops = {
+	.get = stage8g_kgsl_get,
+};
+module_param_cb(stage8g_kgsl_stats, &stage8g_kgsl_ops, NULL, 0444);
+
 /* A failed GPU unmap must not be treated as a safe backing-page free. */
 static atomic64_t stage8c_anon_unmap_blocked = ATOMIC64_INIT(0);
 static atomic64_t stage8c_ion_unmap_blocked = ATOMIC64_INIT(0);
@@ -412,6 +447,33 @@ kgsl_mem_entry_destroy(struct kref *kref)
 
 	/* pull out the memtype before the flags get cleared */
 	memtype = kgsl_memdesc_usermem_type(&entry->memdesc);
+
+	/* Do not lose the allocation or its owner on an incomplete unmap.
+	 * At final kref release no new references can be acquired.
+	 */
+	if (!kgsl_memdesc_is_global(&entry->memdesc) &&
+	    (entry->memdesc.priv & KGSL_MEMDESC_MAPPED)) {
+		kgsl_mmu_put_gpuaddr(&entry->memdesc);
+		if (entry->memdesc.priv & KGSL_MEMDESC_MAPPED) {
+			unsigned long flags;
+
+			spin_lock(&entry->priv->mem_lock);
+			if (entry->id)
+				idr_remove(&entry->priv->mem_idr, entry->id);
+			entry->id = 0;
+			spin_unlock(&entry->priv->mem_lock);
+
+			spin_lock_irqsave(&stage8g_quarantine_lock, flags);
+			list_add_tail(&entry->stage8g_quarantine,
+				&stage8g_quarantined_entries);
+			atomic64_inc(&stage8g_quarantine_objects);
+			atomic64_add(entry->memdesc.size, &stage8g_quarantine_bytes);
+			spin_unlock_irqrestore(&stage8g_quarantine_lock, flags);
+			atomic64_add(entry->memdesc.size, &stage8c_unmap_blocked_bytes);
+			pr_err_ratelimited("KGSL: Stage 8G quarantined failed GPU unmap\n");
+			return;
+		}
+	}
 
 	/* Detach from process list */
 	kgsl_mem_entry_detach_process(entry);
@@ -692,6 +754,7 @@ int kgsl_context_init(struct kgsl_device_private *dev_priv,
 	snprintf(name, sizeof(name), "context-%d", id);
 	kgsl_add_event_group(&context->events, context, name,
 		kgsl_readtimestamp, context);
+	atomic64_inc(&stage8g_contexts);
 out:
 	if (ret) {
 		atomic_dec(&proc_priv->ctxt_count);
@@ -739,6 +802,8 @@ static void kgsl_context_detach(struct kgsl_context *context)
 	context->timers[1] = local_clock();
 	pr_debug("KGSL: Detaching context %d, clock:%llu\n", context->id, context->timers[1]);
 	context->device->ftbl->drawctxt_detach(context);
+
+	atomic64_inc(&stage8g_detached_contexts);
 
 	/*
 	 * Cancel all pending events after the device-specific context is
@@ -789,6 +854,8 @@ kgsl_context_destroy(struct kref *kref)
 	}
 	write_unlock(&device->context_lock);
 	kgsl_sync_timeline_destroy(context);
+	atomic64_dec(&stage8g_contexts);
+	atomic64_dec(&stage8g_detached_contexts);
 	kgsl_process_private_put(context->proc_priv);
 
 	context->timers[2] = local_clock();
@@ -982,6 +1049,8 @@ static void kgsl_destroy_process_private(struct kref *kref)
 	if (private->pagetable->name != KGSL_MMU_GLOBAL_PT)
 		kgsl_mmu_putpagetable(private->pagetable);
 
+	atomic64_dec(&stage8g_processes);
+	atomic64_dec(&stage8g_closed_processes);
 	kfree(private);
 	return;
 }
@@ -1068,6 +1137,8 @@ static struct kgsl_process_private *kgsl_process_private_new(
 
 		kfree(private);
 		private = ERR_PTR(err);
+	} else {
+		atomic64_inc(&stage8g_processes);
 	}
 
 	return private;
@@ -1147,6 +1218,7 @@ static void kgsl_process_private_close(struct kgsl_device_private *dev_priv,
 
 	/* Remove the process struct from the master list */
 	list_del(&private->list);
+	atomic64_inc(&stage8g_closed_processes);
 
 	/*
 	 * Unlock the mutex before releasing the memory - this prevents a
