@@ -1119,6 +1119,16 @@ static void kgsl_iommu_destroy_pagetable(struct kgsl_pagetable *pt)
 		iommu_domain_free(iommu_pt->domain);
 	}
 
+	/* No mappings can be reused after the domain is destroyed. */
+	while (!RB_EMPTY_ROOT(&iommu_pt->rbtree)) {
+		struct rb_node *node = rb_first(&iommu_pt->rbtree);
+		struct kgsl_iommu_addr_entry *entry = rb_entry(node,
+				struct kgsl_iommu_addr_entry, node);
+
+		rb_erase(node, &iommu_pt->rbtree);
+		kmem_cache_free(addr_entry_cache, entry);
+	}
+
 	kfree(iommu_pt);
 }
 
