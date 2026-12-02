@@ -297,11 +297,12 @@ static atomic64_t stage8g_contexts = ATOMIC64_INIT(0);
 static atomic64_t stage8g_detached_contexts = ATOMIC64_INIT(0);
 static atomic64_t stage8g_processes = ATOMIC64_INIT(0);
 static atomic64_t stage8g_closed_processes = ATOMIC64_INIT(0);
+static atomic64_t stage8g_dmabuf_attachments = ATOMIC64_INIT(0);
 
 static int stage8g_kgsl_get(char *buf, const struct kernel_param *kp)
 {
 	return scnprintf(buf, PAGE_SIZE,
-		"quarantine_objects=%lld quarantine_bytes=%lld pending_fences=%lld pending_fence_bytes=%lld cancelled_fences=%lld live_contexts=%lld detached_contexts=%lld live_processes=%lld closed_processes=%lld\n",
+		"quarantine_objects=%lld quarantine_bytes=%lld pending_fences=%lld pending_fence_bytes=%lld cancelled_fences=%lld live_contexts=%lld detached_contexts=%lld live_processes=%lld closed_processes=%lld dmabuf_attachments=%lld\n",
 		(long long)atomic64_read(&stage8g_quarantine_objects),
 		(long long)atomic64_read(&stage8g_quarantine_bytes),
 		(long long)atomic64_read(&stage8g_pending_fences),
@@ -310,7 +311,8 @@ static int stage8g_kgsl_get(char *buf, const struct kernel_param *kp)
 		(long long)atomic64_read(&stage8g_contexts),
 		(long long)atomic64_read(&stage8g_detached_contexts),
 		(long long)atomic64_read(&stage8g_processes),
-		(long long)atomic64_read(&stage8g_closed_processes));
+		(long long)atomic64_read(&stage8g_closed_processes),
+		(long long)atomic64_read(&stage8g_dmabuf_attachments));
 }
 static const struct kernel_param_ops stage8g_kgsl_ops = {
 	.get = stage8g_kgsl_get,
@@ -352,6 +354,7 @@ static void kgsl_destroy_ion(struct kgsl_memdesc *memdesc)
 		dma_buf_unmap_attachment(meta->attach, meta->table,
 			DMA_TO_DEVICE);
 		dma_buf_detach(meta->dmabuf, meta->attach);
+		atomic64_dec(&stage8g_dmabuf_attachments);
 		dma_buf_put(meta->dmabuf);
 		kfree(meta);
 	}
@@ -474,6 +477,14 @@ kgsl_mem_entry_destroy(struct kref *kref)
 			atomic64_inc(&stage8g_quarantine_objects);
 			atomic64_add(entry->memdesc.size, &stage8g_quarantine_bytes);
 			spin_unlock_irqrestore(&stage8g_quarantine_lock, flags);
+			if (entry->memdesc.ops &&
+			    entry->memdesc.ops->free == kgsl_destroy_anon)
+				atomic64_inc(&stage8c_anon_unmap_blocked);
+#ifdef CONFIG_DMA_SHARED_BUFFER
+			if (entry->memdesc.ops &&
+			    entry->memdesc.ops->free == kgsl_destroy_ion)
+				atomic64_inc(&stage8c_ion_unmap_blocked);
+#endif
 			atomic64_add(entry->memdesc.size, &stage8c_unmap_blocked_bytes);
 			pr_err_ratelimited("KGSL: Stage 8G quarantined failed GPU unmap\n");
 			return;
@@ -2868,6 +2879,7 @@ static int kgsl_setup_dma_buf(struct kgsl_device *device,
 		goto out;
 	}
 
+	atomic64_inc(&stage8g_dmabuf_attachments);
 	meta->dmabuf = dmabuf;
 	meta->attach = attach;
 
@@ -2915,8 +2927,10 @@ out:
 	if (ret) {
 		if (!IS_ERR_OR_NULL(sg_table))
 			dma_buf_unmap_attachment(attach, sg_table, DMA_TO_DEVICE);
-		if (!IS_ERR_OR_NULL(attach))
+		if (!IS_ERR_OR_NULL(attach)) {
 			dma_buf_detach(dmabuf, attach);
+			atomic64_dec(&stage8g_dmabuf_attachments);
+		}
 
 		entry->priv_data = NULL;
 		entry->memdesc.sgt = NULL;
