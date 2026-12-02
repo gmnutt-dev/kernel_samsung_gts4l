@@ -288,6 +288,14 @@ int kgsl_add_event(struct kgsl_device *device, struct kgsl_event_group *group,
 
 	spin_lock(&group->lock);
 
+	/* Detach marks the context before cancelling under this lock. */
+	if (context && kgsl_context_detached(context)) {
+		spin_unlock(&group->lock);
+		kgsl_context_put(context);
+		kmem_cache_free(events_cache, event);
+		return -ENOENT;
+	}
+
 	/*
 	 * Check to see if the requested timestamp has already retired.  If so,
 	 * schedule the callback right away
