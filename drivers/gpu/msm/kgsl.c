@@ -289,6 +289,10 @@ static atomic64_t stage8g_quarantine_objects = ATOMIC64_INIT(0);
 static atomic64_t stage8g_quarantine_bytes = ATOMIC64_INIT(0);
 static atomic64_t stage8g_pending_fences = ATOMIC64_INIT(0);
 static atomic64_t stage8g_pending_fence_bytes = ATOMIC64_INIT(0);
+static atomic64_t stage8g_cancelled_fences = ATOMIC64_INIT(0);
+/* External fences may cover other devices: cancellation is opt-in. */
+static bool stage8g_cancel_close_fences;
+module_param_named(stage8g_cancel_close_fences, stage8g_cancel_close_fences, bool, 0644);
 static atomic64_t stage8g_contexts = ATOMIC64_INIT(0);
 static atomic64_t stage8g_detached_contexts = ATOMIC64_INIT(0);
 static atomic64_t stage8g_processes = ATOMIC64_INIT(0);
@@ -297,11 +301,12 @@ static atomic64_t stage8g_closed_processes = ATOMIC64_INIT(0);
 static int stage8g_kgsl_get(char *buf, const struct kernel_param *kp)
 {
 	return scnprintf(buf, PAGE_SIZE,
-		"quarantine_objects=%lld quarantine_bytes=%lld pending_fences=%lld pending_fence_bytes=%lld live_contexts=%lld detached_contexts=%lld live_processes=%lld closed_processes=%lld\n",
+		"quarantine_objects=%lld quarantine_bytes=%lld pending_fences=%lld pending_fence_bytes=%lld cancelled_fences=%lld live_contexts=%lld detached_contexts=%lld live_processes=%lld closed_processes=%lld\n",
 		(long long)atomic64_read(&stage8g_quarantine_objects),
 		(long long)atomic64_read(&stage8g_quarantine_bytes),
 		(long long)atomic64_read(&stage8g_pending_fences),
 		(long long)atomic64_read(&stage8g_pending_fence_bytes),
+		(long long)atomic64_read(&stage8g_cancelled_fences),
 		(long long)atomic64_read(&stage8g_contexts),
 		(long long)atomic64_read(&stage8g_detached_contexts),
 		(long long)atomic64_read(&stage8g_processes),
@@ -1144,6 +1149,31 @@ static struct kgsl_process_private *kgsl_process_private_new(
 	return private;
 }
 
+/* The waiter frees itself after invoking its callback. Serialize access
+ * to the handle exactly as draw-object sync events do. The caller owns
+ * a temporary entry reference; successful cancellation consumes the
+ * reference otherwise owned by the callback.
+ */
+static void stage8g_cancel_entry_fence(struct kgsl_mem_entry *entry)
+{
+	unsigned long flags;
+	bool cancelled = false;
+
+	spin_lock_irqsave(&entry->stage8g_fence_lock, flags);
+	if (entry->stage8g_fence &&
+	    kgsl_sync_fence_async_cancel(entry->stage8g_fence)) {
+		entry->stage8g_fence = NULL;
+		atomic64_dec(&stage8g_pending_fences);
+		atomic64_sub(entry->memdesc.size, &stage8g_pending_fence_bytes);
+		atomic64_inc(&stage8g_cancelled_fences);
+		cancelled = true;
+	}
+	spin_unlock_irqrestore(&entry->stage8g_fence_lock, flags);
+
+	if (cancelled)
+		kgsl_mem_entry_put(entry);
+}
+
 static void process_release_memory(struct kgsl_process_private *private)
 {
 	struct kgsl_mem_entry *entry;
@@ -1167,7 +1197,19 @@ static void process_release_memory(struct kgsl_process_private *private)
 			spin_unlock(&private->mem_lock);
 			kgsl_mem_entry_put(entry);
 		} else {
+			/* Final file release follows context detachment. Do not
+			 * cancel externally owned fences by default.
+			 */
+			bool cancel = READ_ONCE(stage8g_cancel_close_fences) &&
+				private->pagetable->name != KGSL_MMU_GLOBAL_PT &&
+				!kgsl_memdesc_is_secured(&entry->memdesc) &&
+				kgsl_mem_entry_get(entry);
+
 			spin_unlock(&private->mem_lock);
+			if (cancel) {
+				stage8g_cancel_entry_fence(entry);
+				kgsl_mem_entry_put(entry);
+			}
 		}
 		next = next + 1;
 	}
@@ -2190,6 +2232,13 @@ static long gpuobj_free_on_timestamp(struct kgsl_device_private *dev_priv,
 static void gpuobj_free_fence_func(void *priv)
 {
 	struct kgsl_mem_entry *entry = priv;
+	unsigned long flags;
+
+	spin_lock_irqsave(&entry->stage8g_fence_lock, flags);
+	entry->stage8g_fence = NULL;
+	atomic64_dec(&stage8g_pending_fences);
+	atomic64_sub(entry->memdesc.size, &stage8g_pending_fence_bytes);
+	spin_unlock_irqrestore(&entry->stage8g_fence_lock, flags);
 
 	INIT_WORK(&entry->work, _deferred_put);
 	queue_work(kgsl_driver.mem_workqueue, &entry->work);
@@ -2200,6 +2249,7 @@ static long gpuobj_free_on_fence(struct kgsl_device_private *dev_priv,
 {
 	struct kgsl_sync_fence_waiter *handle;
 	struct kgsl_gpu_event_fence event;
+	unsigned long flags;
 	long ret;
 
 	if (!kgsl_mem_entry_set_pend(entry))
@@ -2219,8 +2269,15 @@ static long gpuobj_free_on_fence(struct kgsl_device_private *dev_priv,
 		return -EINVAL;
 	}
 
+	spin_lock_irqsave(&entry->stage8g_fence_lock, flags);
 	handle = kgsl_sync_fence_async_wait(event.fd,
 		gpuobj_free_fence_func, entry);
+	if (!IS_ERR_OR_NULL(handle)) {
+		entry->stage8g_fence = handle;
+		atomic64_inc(&stage8g_pending_fences);
+		atomic64_add(entry->memdesc.size, &stage8g_pending_fence_bytes);
+	}
+	spin_unlock_irqrestore(&entry->stage8g_fence_lock, flags);
 
 	/* Already own pending_free; no asynchronous callback was queued. */
 	if (handle == NULL) {
