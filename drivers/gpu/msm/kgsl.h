@@ -272,6 +272,10 @@ struct kgsl_mem_entry {
 	struct kref refcount;
 	u64 stage7h_birth_ns;
 	u64 stage7h_committed_bytes;
+	/* Stage 8G: failed-unmap ownership and fence serialization. */
+	struct list_head stage8g_quarantine;
+	spinlock_t stage8g_fence_lock;
+	struct kgsl_sync_fence_waiter *stage8g_fence;
 	struct kgsl_memdesc memdesc;
 	void *priv_data;
 	struct rb_node node;
