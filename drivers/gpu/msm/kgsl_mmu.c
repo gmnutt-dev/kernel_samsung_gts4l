@@ -442,7 +442,10 @@ void kgsl_mmu_put_gpuaddr(struct kgsl_memdesc *memdesc)
 	 * try to map this range in future, the iommu driver will throw
 	 * a BUG_ON() because it feels we are overwriting a mapping.
 	*/
-	if (PT_OP_VALID(pagetable, put_gpuaddr) && (unmap_fail == 0))
+	if (unmap_fail)
+		return;
+
+	if (PT_OP_VALID(pagetable, put_gpuaddr))
 		pagetable->pt_ops->put_gpuaddr(memdesc);
 
 	memdesc->pagetable = NULL;
