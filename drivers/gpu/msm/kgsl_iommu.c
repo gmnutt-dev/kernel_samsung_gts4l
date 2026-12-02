@@ -12,6 +12,8 @@
  *
  */
 #include <linux/types.h>
+#include <linux/moduleparam.h>
+#include <linux/atomic.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/spinlock.h>
@@ -79,6 +81,21 @@ struct kgsl_iommu_addr_entry {
 };
 
 static struct kmem_cache *addr_entry_cache;
+
+#undef MODULE_PARAM_PREFIX
+#define MODULE_PARAM_PREFIX "kgsl."
+
+static atomic64_t stage8g_residual_va_records = ATOMIC64_INIT(0);
+
+static int stage8g_va_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE, "residual_va_records_reaped=%lld\n",
+		(long long)atomic64_read(&stage8g_residual_va_records));
+}
+static const struct kernel_param_ops stage8g_va_ops = {
+	.get = stage8g_va_get,
+};
+module_param_cb(stage8g_va_stats, &stage8g_va_ops, NULL, 0444);
 
 /*
  * There are certain memory allocations (ringbuffer, memstore, etc) that need to
@@ -1127,6 +1144,7 @@ static void kgsl_iommu_destroy_pagetable(struct kgsl_pagetable *pt)
 
 		rb_erase(node, &iommu_pt->rbtree);
 		kmem_cache_free(addr_entry_cache, entry);
+		atomic64_inc(&stage8g_residual_va_records);
 	}
 
 	kfree(iommu_pt);
