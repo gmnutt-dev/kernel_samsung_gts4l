@@ -36,6 +36,8 @@ struct msm_iommu_map {
 	struct dma_attrs attrs;
 	unsigned int users;
 	bool cached;
+	bool idle_accounted;
+	u64 bytes;
 };
 
 struct msm_iommu_meta {
@@ -52,6 +54,38 @@ static atomic64_t stage8b_reuses = ATOMIC64_INIT(0);
 static atomic64_t stage8b_active = ATOMIC64_INIT(0);
 static atomic64_t stage8b_final_active = ATOMIC64_INIT(0);
 static atomic64_t stage8b_failed = ATOMIC64_INIT(0);
+
+/* -1 preserves vendor delayed-unmap; 0 disables idle caching.
+ * Positive values cap admission of new idle mappings, not active users.
+ */
+static int stage8g_max_idle = -1;
+module_param_named(stage8g_max_idle, stage8g_max_idle, int, 0644);
+static atomic64_t stage8g_idle_maps = ATOMIC64_INIT(0);
+static atomic64_t stage8g_idle_bytes = ATOMIC64_INIT(0);
+static atomic64_t stage8g_idle_bypasses = ATOMIC64_INIT(0);
+
+static int stage8g_iommu_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE,
+		"idle_maps=%lld idle_bytes=%lld idle_bypasses=%lld\n",
+		(long long)atomic64_read(&stage8g_idle_maps),
+		(long long)atomic64_read(&stage8g_idle_bytes),
+		(long long)atomic64_read(&stage8g_idle_bypasses));
+}
+static const struct kernel_param_ops stage8g_iommu_ops = {
+	.get = stage8g_iommu_get,
+};
+module_param_cb(stage8g_iommu_stats, &stage8g_iommu_ops, NULL, 0444);
+
+/* All transitions are serialized by msm_iommu_map_mutex. */
+static void stage8g_leave_idle(struct msm_iommu_map *map)
+{
+	if (!map->idle_accounted)
+		return;
+	map->idle_accounted = false;
+	atomic64_dec(&stage8g_idle_maps);
+	atomic64_sub(map->bytes, &stage8g_idle_bytes);
+}
 
 static int stage8b_iommu_get(char *buf, const struct kernel_param *kp)
 {
@@ -131,6 +165,7 @@ static struct msm_iommu_map *msm_iommu_lookup(struct msm_iommu_meta *meta,
 /* Own a complete scatterlist until the actual DMA unmap. */
 static void msm_iommu_map_release(struct msm_iommu_map *map)
 {
+	stage8g_leave_idle(map);
 	list_del(&map->lnode);
 	dma_unmap_sg_attrs(map->dev, map->table.sgl, map->nents,
 			map->dir, &map->attrs);
@@ -211,6 +246,7 @@ int msm_dma_map_sg_attrs(struct device *dev, struct scatterlist *sg, int nents,
 		map = NULL;
 	}
 	if (map) {
+		stage8g_leave_idle(map);
 		map->users++;
 		map->cached |= cached;
 		msm_iommu_copy_dma(map, sg);
@@ -238,6 +274,7 @@ int msm_dma_map_sg_attrs(struct device *dev, struct scatterlist *sg, int nents,
 	dst = map->table.sgl;
 	for_each_sg(sg, src, nents, i) {
 		sg_set_page(dst, sg_page(src), src->length, src->offset);
+		map->bytes += src->length;
 		dst = sg_next(dst);
 	}
 
@@ -287,8 +324,20 @@ void msm_dma_unmap_sg(struct device *dev, struct scatterlist *sgl, int nents,
 		goto out;
 	map->users--;
 	atomic64_dec(&stage8b_active);
-	if (!map->users && !map->cached)
-		msm_iommu_map_release(map);
+	if (!map->users) {
+		int limit = READ_ONCE(stage8g_max_idle);
+
+		if (!map->cached || (limit >= 0 &&
+		    atomic64_read(&stage8g_idle_maps) >= limit)) {
+			if (map->cached)
+				atomic64_inc(&stage8g_idle_bypasses);
+			msm_iommu_map_release(map);
+		} else {
+			map->idle_accounted = true;
+			atomic64_inc(&stage8g_idle_maps);
+			atomic64_add(map->bytes, &stage8g_idle_bytes);
+		}
+	}
 	msm_iommu_meta_reap(meta);
 out:
 	mutex_unlock(&msm_iommu_map_mutex);
