@@ -12,6 +12,8 @@
  *
  */
 #include <linux/export.h>
+#include <linux/moduleparam.h>
+#include <linux/atomic.h>
 #include <linux/types.h>
 #include <linux/device.h>
 #include <linux/spinlock.h>
@@ -25,6 +27,21 @@
 #include "kgsl_device.h"
 #include "kgsl_sharedmem.h"
 
+#undef MODULE_PARAM_PREFIX
+#define MODULE_PARAM_PREFIX "kgsl."
+
+static atomic64_t stage8g_pagetables = ATOMIC64_INIT(0);
+
+static int stage8g_pt_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE, "live_pagetables=%lld\n",
+		(long long)atomic64_read(&stage8g_pagetables));
+}
+static const struct kernel_param_ops stage8g_pt_ops = {
+	.get = stage8g_pt_get,
+};
+module_param_cb(stage8g_pt_stats, &stage8g_pt_ops, NULL, 0444);
+
 static void pagetable_remove_sysfs_objects(struct kgsl_pagetable *pagetable);
 
 static void kgsl_destroy_pagetable(struct kref *kref)
@@ -37,6 +54,7 @@ static void kgsl_destroy_pagetable(struct kref *kref)
 	if (PT_OP_VALID(pagetable, mmu_destroy_pagetable))
 		pagetable->pt_ops->mmu_destroy_pagetable(pagetable);
 
+	atomic64_dec(&stage8g_pagetables);
 	kfree(pagetable);
 }
 
@@ -319,6 +337,7 @@ kgsl_mmu_createpagetableobject(struct kgsl_mmu *mmu, unsigned int name)
 	}
 
 	spin_lock_irqsave(&kgsl_driver.ptlock, flags);
+	atomic64_inc(&stage8g_pagetables);
 	list_add(&pagetable->list, &kgsl_driver.pagetable_list);
 	spin_unlock_irqrestore(&kgsl_driver.ptlock, flags);
 
