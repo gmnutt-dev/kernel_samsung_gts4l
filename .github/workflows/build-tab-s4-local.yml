@@ -1,0 +1,78 @@
+name: Tab S4 kernel (local runner)
+
+on:
+  push:
+    branches:
+      - experiment/stage8g-graphics-lifetime
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tab-s4-kernel-build
+  cancel-in-progress: false
+
+jobs:
+  kernel:
+    runs-on: [self-hosted, linux, x64, kernel-build, arm64, tab-s4]
+    timeout-minutes: 120
+    env:
+      ARCH: arm64
+      TOOLCHAIN: /opt/toolchains/gcc-linaro-6.5.0-2018.12-x86_64_aarch64-linux-gnu
+      ARTIFACT_ROOT: /build/ramdisk/kernel_samsung_gts4l/artifacts
+      JOBS: '24'
+    steps:
+      - name: Check out exact revision
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Compile and verify kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CROSS_COMPILE="$TOOLCHAIN/bin/aarch64-linux-gnu-"
+          compiler="${CROSS_COMPILE}gcc"
+          test -x "$compiler"
+          "$compiler" --version
+          test "$("$compiler" -dumpversion)" = 6.5.0
+          test "$(findmnt -n -o FSTYPE -T "$GITHUB_WORKSPACE")" = tmpfs
+          mkdir -p "$ARTIFACT_ROOT"
+          test "$(findmnt -n -o FSTYPE -T "$ARTIFACT_ROOT")" = tmpfs
+          out="$(mktemp -d "$RUNNER_TEMP/tab-s4-out.XXXXXX")"
+          staging="$(mktemp -d "$ARTIFACT_ROOT/.staging.XXXXXX")"
+          trap 'rm -rf -- "$out" "$staging"' EXIT
+          test "$(findmnt -n -o FSTYPE -T "$out")" = tmpfs
+          jobs="$(nproc)"
+          if (( jobs > JOBS )); then jobs="$JOBS"; fi
+          make O="$out" HOSTCC="gcc -fcommon" gts4lwifi_defconfig
+          make O="$out" HOSTCC="gcc -fcommon" olddefconfig
+          for opt in CONFIG_ZRAM=y CONFIG_EXFAT_FS=y CONFIG_IKCONFIG=y '# CONFIG_ZSWAP is not set' '# CONFIG_VNSWAP is not set'; do
+            grep -Fxq "$opt" "$out/.config" || { echo "Unexpected config: $opt"; exit 1; }
+          done
+          make O="$out" HOSTCC="gcc -fcommon" -j"$jobs" 2>&1 | tee "$staging/build.log"
+          make O="$out" HOSTCC="gcc -fcommon" -j"$jobs" Image.gz Image.gz-dtb 2>&1 | tee -a "$staging/build.log"
+          boot="$out/arch/arm64/boot"
+          for image in Image.gz Image.gz-dtb; do
+            test -s "$boot/$image"
+            cp "$boot/$image" "$staging/"
+          done
+          sh scripts/extract-ikconfig "$staging/Image.gz" > "$staging/embedded.config"
+          cmp "$out/.config" "$staging/embedded.config"
+          cp "$out/.config" "$staging/kernel.config"
+          {
+            printf 'commit=%s\n' "$(git rev-parse HEAD)"
+            printf 'ref=%s\n' "$GITHUB_REF"
+            printf 'defconfig=gts4lwifi_defconfig\n'
+            printf 'kernelrelease=%s\n' "$(make -s O="$out" HOSTCC="gcc -fcommon" kernelrelease)"
+            printf 'jobs=%s\n' "$jobs"
+            "$compiler" --version
+          } > "$staging/build-manifest.txt"
+          (cd "$staging"; sha256sum Image.gz Image.gz-dtb kernel.config embedded.config build-manifest.txt > SHA256SUMS)
+          dest="$ARTIFACT_ROOT/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          test ! -e "$dest"
+          mv "$staging" "$dest"
+          printf 'Verified local artifacts: %s\n' "$dest"
+          printf '### Verified local kernel artifacts\n\n`%s`\n' "$dest" >> "$GITHUB_STEP_SUMMARY"
