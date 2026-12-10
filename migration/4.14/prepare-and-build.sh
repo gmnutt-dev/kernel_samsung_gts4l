@@ -8494,7 +8494,14 @@ actual=(root/p).read_text()
 marker="\t.quad\t0xecefecef\t\t\t// Samsung non-PROCA image marker"
 assert actual.count(marker)==1
 assert actual.replace(marker,"\t.quad\t0\t\t\t\t// reserved")==base
-assert (root/"arch/arm64/kernel/setup.c").read_text()==subprocess.check_output(["git","-C",str(root),"show","HEAD:arch/arm64/kernel/setup.c"],text=True)
+# M4 already appends the original Samsung hardware-revision early_param.
+# Reconstruct that exact baseline, not a pristine donor setup.c.
+setup_base=subprocess.check_output(["git","-C",str(root),"show","HEAD:arch/arm64/kernel/setup.c"],text=True)
+src=(old/"arch/arm64/kernel/setup.c").read_text()
+a=src.index("static int __init msm_hw_rev_setup(")
+b=src.index('early_param("androidboot.revision", msm_hw_rev_setup);',a)+len('early_param("androidboot.revision", msm_hw_rev_setup);')
+expected_setup=setup_base+"\nunsigned int system_rev;\nEXPORT_SYMBOL(system_rev);\n"+src[a:b]+"\n"
+assert (root/"arch/arm64/kernel/setup.c").read_text()==expected_setup,"setup.c differs from donor plus original M4 hardware revision parser"
 original=(old/p).read_text()
 assert ".quad\t0xecefecef\t\t\t// Magic number for proca ta" in original
 assert "#ifdef CONFIG_PROCA" in original
@@ -8512,7 +8519,7 @@ assert 0x80000000+off+size<=0x84f00000
 print("M17d ARM64 header gate PASSED: Samsung non-PROCA marker at offset 0x28; native startup otherwise unchanged")
 PY
 cat > "$dest/M17D-HEADER-GATE.txt" <<'EOF'
-NOT FLASHABLE AS DELIVERED. Working original SM-T830 boot image has ARM64 text offset 0x80000, flags 0xa, reserved field at offset 0x28 = 0xecefecef; M17c had zero in this field. Original Samsung head.S explicitly emits that magic when CONFIG_PROCA is not enabled. Test the original marker only; no PROCA implementation, secure-world calls, firmware or bootloader changes. Remove M17c physical and early mapping checkpoints entirely. Restore M17a configuration, graphics enabled, KASLR off, verbose initcall logging, with unique M17d release suffix. Compile-time gate checks head.S differs from pinned donor by precisely one header data line, setup.c matches donor, and emitted header fields match expected values. This is a compatibility hypothesis, not proof that bootloader consumes the marker. Persistent RAM logging was unavailable during previous trial. Preserve recovery and original rollback boot image.
+NOT FLASHABLE AS DELIVERED. Working original SM-T830 boot image has ARM64 text offset 0x80000, flags 0xa, reserved field at offset 0x28 = 0xecefecef; M17c had zero in this field. Original Samsung head.S explicitly emits that magic when CONFIG_PROCA is not enabled. Test the original marker only; no PROCA implementation, secure-world calls, firmware or bootloader changes. Remove M17c physical and early mapping checkpoints entirely. Restore M17a configuration, graphics enabled, KASLR off, verbose initcall logging, with unique M17d release suffix. Compile-time gate checks head.S differs from pinned donor by precisely one header data line, setup.c matches donor plus the exact existing M4 Samsung hardware revision parser, and emitted header fields match expected values. This is a compatibility hypothesis, not proof that bootloader consumes the marker. Persistent RAM logging was unavailable during previous trial. Preserve recovery and original rollback boot image.
 EOF
 # No AK3 installer or flashable boot image is produced at M17d.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
