@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M12a: audit Samsung GPU voltage voting and correct the native GPU droop register. Samsung hardware graft onto the OnePlus CAF 4.14 kernel.
+# M12b: restore Samsung GX/MX source-clock and PLL voting, activate full GFXCC trial. Samsung hardware graft onto the OnePlus CAF 4.14 kernel.
 # Never flash this integration trial: compiling is not proof of board compatibility.
 set -euo pipefail
 dest="$(realpath "$1")"
@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M12a\nstatus=GPU voltage audit and native GPU register correction trial, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M12b\nstatus=Samsung dual-rail GFXCC provider activation trial, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -1208,6 +1208,164 @@ s=s.replace(a,a+"\n\t/* GPUCC_GPU_DD_WRAP_CTRL is not the graphics branch CBCR. 
 p.write_text(s)
 print("M12a GPU droop register corrected from CBCR 0x1098 to 0x0430")
 PY
+# M12b: Samsung-specific voltage data is loaded before CCF registration.
+# Separate regulator handles retain independent source and PLL votes on MX.
+python3 - "$donor" <<'PY'
+from pathlib import Path
+import sys
+p=Path(sys.argv[1])/"drivers/clk/qcom/gpucc-msm8998.c"
+s=p.read_text()
+def edit(a,b):
+    global s
+    assert s.count(a)==1,(a,s.count(a))
+    s=s.replace(a,b)
+# Extra zero row protects the CCF initial-level rollback index (num_levels).
+# The nine real rows are filled from the original Samsung device tree.
+edit("enum {\n\tP_GPU_XO,", """#define GTS4L_GPU_LEVELS 9
+static int gts4l_source_uv[(GTS4L_GPU_LEVELS + 1) * 2];
+static int gts4l_pll_uv[GTS4L_GPU_LEVELS + 1];
+static unsigned long gts4l_source_fmax[GTS4L_GPU_LEVELS];
+static unsigned long gts4l_pll_fmax[GTS4L_GPU_LEVELS] = { 0, 1420000500 };
+static DEFINE_VDD_REGULATORS(gts4l_source_vdd, GTS4L_GPU_LEVELS, 2,
+                            gts4l_source_uv);
+static DEFINE_VDD_REGULATORS(gts4l_pll_vdd, GTS4L_GPU_LEVELS, 1,
+                            gts4l_pll_uv);
+static struct clk_init_data gts4l_pll_init, gts4l_branch_init, gts4l_source_init;
+
+enum {
+	P_GPU_XO,""")
+helper="""/* Preserve Samsung's independent GX+MX source vote and PLL MX vote. */
+static int gts4l_gpu_voltage_init(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct device_node *np = dev->of_node;
+	u32 gx[GTS4L_GPU_LEVELS * 3], mx[GTS4L_GPU_LEVELS * 2];
+	struct regulator *reg;
+	struct clk *xo;
+	int i;
+
+	if (of_property_count_u32_elems(np, "qcom,gfxfreq-speedbin0") != ARRAY_SIZE(gx) ||
+	    of_property_count_u32_elems(np, "qcom,gfxfreq-mx-speedbin0") != ARRAY_SIZE(mx) ||
+	    of_property_read_u32_array(np, "qcom,gfxfreq-speedbin0", gx, ARRAY_SIZE(gx)) ||
+	    of_property_read_u32_array(np, "qcom,gfxfreq-mx-speedbin0", mx, ARRAY_SIZE(mx)))
+		return -EINVAL;
+
+	for (i = 0; i < GTS4L_GPU_LEVELS; i++) {
+		u32 expected_rate = i ? ftbl_gfx3d_clk_src[i - 1].freq : 0;
+		u32 expected_mx = !i ? 0 : i <= 4 ? 128 : i <= 6 ? 256 : 384;
+
+		if (gx[3*i] != expected_rate || gx[3*i+1] != i ||
+		    gx[3*i+2] != expected_mx || mx[2*i] != expected_rate ||
+		    mx[2*i+1] != expected_mx)
+			return -EINVAL;
+		gts4l_source_fmax[i] = gx[3*i];
+		gts4l_source_uv[2*i] = gx[3*i+1];
+		gts4l_source_uv[2*i+1] = gx[3*i+2];
+		gts4l_pll_uv[i] = mx[2*i+1];
+	}
+	/* Require early GPUCC registration before programming the full block. */
+	xo = devm_clk_get(dev, "gpucc_xo");
+	if (IS_ERR(xo))
+		return PTR_ERR(xo);
+
+	reg = devm_regulator_get(dev, "vdd_gpucc");
+	if (IS_ERR(reg))
+		return PTR_ERR(reg);
+	gts4l_source_vdd.regulator[0] = reg;
+	reg = devm_regulator_get(dev, "vdd_mx");
+	if (IS_ERR(reg))
+		return PTR_ERR(reg);
+	gts4l_source_vdd.regulator[1] = reg;
+	reg = devm_regulator_get(dev, "vdd_gpu_mx");
+	if (IS_ERR(reg))
+		return PTR_ERR(reg);
+	gts4l_pll_vdd.regulator[0] = reg;
+
+	/* Do not change the ordinary donor clock descriptions. */
+	gts4l_source_init = gfx3d_clk_data;
+	gts4l_source_init.vdd_class = &gts4l_source_vdd;
+	gts4l_source_init.rate_max = gts4l_source_fmax;
+	gts4l_source_init.num_rate_max = GTS4L_GPU_LEVELS;
+	gfx3d_clk_src.clkr.hw.init = &gts4l_source_init;
+
+	gts4l_pll_init = *gpu_pll0_pll.clkr.hw.init;
+	gts4l_pll_init.vdd_class = &gts4l_pll_vdd;
+	gts4l_pll_init.rate_max = gts4l_pll_fmax;
+	gts4l_pll_init.num_rate_max = GTS4L_GPU_LEVELS;
+	gpu_pll0_pll.clkr.hw.init = &gts4l_pll_init;
+
+	gts4l_branch_init = *gpucc_gfx3d_clk.clkr.hw.init;
+	gts4l_branch_init.vdd_class = NULL;
+	gts4l_branch_init.rate_max = NULL;
+	gts4l_branch_init.num_rate_max = 0;
+	gpucc_gfx3d_clk.clkr.hw.init = &gts4l_branch_init;
+	return 0;
+}
+
+"""
+edit("int gpucc_msm8998_probe(struct platform_device *pdev)\n",helper+"int gpucc_msm8998_probe(struct platform_device *pdev)\n")
+# Fix CRC table off-by-one and handle failed power/rate operations.
+edit("static void enable_gfx_crc(void __iomem *base)\n{\n\tu32 regval;\n\n\tclk_set_rate(gpucc_gfx3d_clk.clkr.hw.clk, \n\t\t\tftbl_gfx3d_clk_src[VDD_GFX_LOW_SVS].freq);",
+"""static int enable_gfx_crc(void __iomem *base, struct regulator *gx)
+{
+	u32 regval;
+	int rc, disable_rc;
+
+	/* Samsung's safe start is speedbin index 2 (257 MHz). The donor
+	 * table has no OFF row: index 1 is 257 MHz and index 7 is 710 MHz.
+	 */
+	rc = clk_set_rate(gpucc_gfx3d_clk.clkr.hw.clk,
+			  ftbl_gfx3d_clk_src[VDD_GFX_LOW_SVS - 1].freq);
+	if (rc)
+		return rc;""")
+edit('\tif (regulator_enable(vdd_gpucc.regulator[0]))\n\t\tpr_warn("Failed to enable VDD_GPUCC during CRC sequence!\\n");',"""	rc = regulator_enable(gx);
+	if (rc)
+		goto collapse_cx;""")
+edit("\tclk_prepare_enable(gpucc_gfx3d_clk.clkr.hw.clk);",
+"""	rc = clk_prepare_enable(gpucc_gfx3d_clk.clkr.hw.clk);
+	if (rc)
+		goto collapse_gx;""")
+edit("\tclk_set_rate(gpucc_gfx3d_clk.clkr.hw.clk, \n\t\t\tftbl_gfx3d_clk_src[VDD_GFX_TURBO_L1].freq);",
+"""	rc = clk_set_rate(gpucc_gfx3d_clk.clkr.hw.clk,
+			  ftbl_gfx3d_clk_src[VDD_GFX_TURBO_L1 - 1].freq);""")
+edit("\t/* Turn off the gpu_cx and gpu_gx GDSCs */","collapse_gx:\n\t/* Turn off the gpu_cx and gpu_gx GDSCs */")
+edit("\tregulator_disable(vdd_gpucc.regulator[0]);\n\tregval = readl_relaxed(base + GPU_CX_GDSCR_OFFSET);",
+"""	disable_rc = regulator_disable(gx);
+	if (!rc)
+		rc = disable_rc;
+collapse_cx:
+	regval = readl_relaxed(base + GPU_CX_GDSCR_OFFSET);""")
+edit("\twritel_relaxed(regval, base + GPU_CX_GDSCR_OFFSET);\n}\n\n/*\nstatic struct mux_clk gfxcc_dbg_clk",
+"\twritel_relaxed(regval, base + GPU_CX_GDSCR_OFFSET);\n\treturn rc;\n}\n\n/*\nstatic struct mux_clk gfxcc_dbg_clk")
+edit("\tvoid __iomem *base;\n\tint rc;\n\n\tres = platform_get_resource", """	void __iomem *base;
+	int rc;
+	bool samsung = of_property_read_bool(pdev->dev.of_node,
+					     "samsung,legacy-gpu-voltage-votes");
+
+	res = platform_get_resource""")
+edit("\tif (IS_ERR(base)) {\n\t\tdev_err(&pdev->dev, \"Unable to map GFX3D clock controller.\\n\");\n\t\treturn -EINVAL;\n\t}",
+"\tif (!base)\n\t\treturn -ENOMEM;")
+# Move CRC fixed-factor registration after regulator lookup, avoiding
+# registering any clock while a prerequisite is still deferring.
+a="\t/* Register clock fixed factor for CRC divide. */\n\trc = devm_clk_hw_register(&pdev->dev, &crc_div.hw);\n\tif (rc) {\n\t\tdev_err(&pdev->dev, \"Failed to register hardware clock\\n\");\n\t\treturn rc;\n\t}\n\n"
+edit(a,"")
+edit("\tvdd_gpucc.regulator[0] = devm_regulator_get(&pdev->dev, \"vdd_gpucc\");",
+"""	if (samsung) {
+		rc = gts4l_gpu_voltage_init(pdev);
+		if (rc)
+			return rc;
+	} else {
+	vdd_gpucc.regulator[0] = devm_regulator_get(&pdev->dev, "vdd_gpucc");""")
+edit("\t/* Clear the DBG_CLK_DIV bits of the GPU debug register */",
+"\t}\n\n"+a+"\t/* Clear the DBG_CLK_DIV bits of the GPU debug register */")
+edit("\tenable_gfx_crc(base);",
+"""	rc = enable_gfx_crc(base, samsung ? gts4l_source_vdd.regulator[0] :
+			    vdd_gpucc.regulator[0]);
+	if (rc)
+		return rc;""")
+p.write_text(s)
+print("M12b Samsung GPU source dual-rail and PLL voltage voting implemented; CRC indices corrected")
+PY
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
 config SEC_GTS4LWIFI_PROJECT
@@ -1341,7 +1499,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m12a"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m12b"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -1899,7 +2057,54 @@ for dtb in sorted(dest.glob("*.dtb")):
         w.writerow(["gfx_hz","samsung_gx_corner","samsung_source_mx_level","samsung_pll_mx_min_active","donor_source_mx_vote","donor_branch_mx_level","donor_pll_mx_min_active"])
         for i,freq in enumerate(rates):
             w.writerow([freq,i,mx[i],128 if freq else "off", "none",mx[i] if freq else "off",48 if freq else "off"])
-    print("M12a",dtb.name,"eight GPU rates and both Samsung voltage tables verified; full GFXCC remains inactive")
+    print("M12a",dtb.name,"eight GPU rates and both Samsung voltage tables verified before M12b activation")
+    # The donor's actual provider and legacy namespace mapping are used;
+    # debug is still disabled. No fabricated PLL or diagnostic clock.
+    put(gfx,"compatible","qcom,gpucc-msm8998",typ="s")
+    put(gfx,"samsung,legacy-clock-ids")
+    put(gfx,"samsung,legacy-gpu-voltage-votes")
+    put(gfx,"#reset-cells",1)
+    assert "clocks" not in gf and "clock-names" not in gf,(dtb,gfx)
+    early_map={int(r["legacy_id"],16):r for r in read("m8-provider-clock-map.tsv") if r["provider"]=="gpu_early" and r["native_index"]}
+    xo=early_map[0xc4e1a890]
+    assert xo["native_symbol"]=="GPUCC_XO",xo
+    put(gfx,"clocks",eh,0xc4e1a890);put(gfx,"clock-names","gpucc_xo",typ="s")
+    gfx_map={int(r["legacy_id"],16):r for r in read("m8-provider-clock-map.tsv") if r["provider"]=="gfx" and r["native_index"]}
+    assert gfx_map[0x917f76ef]["native_symbol"]=="GFX3D_CLK_SRC"
+    assert gfx_map[0x95f01bd5]["native_symbol"]=="GPUCC_GFX3D_CLK"
+    final12=parse(dtb)
+    gfxh=cells(gf["phandle"])[0]
+    hh={cells(v.get("phandle",v.get("linux,phandle",b"")))[0]:p for p,v in final12.items() if "phandle" in v or "linux,phandle" in v}
+    def active12(path):
+        while True:
+            if final12[path].get("status",b"okay\0") not in (b"okay\0",b"ok\0"):return False
+            if path=="/":return True
+            path=path.rsplit("/",1)[0] or "/"
+    refs12=[]
+    for path,props in final12.items():
+        for prop in ("clocks","assigned-clocks","assigned-clock-parents"):
+            if prop not in props:continue
+            a=cells(props[prop]);i=0
+            while i<len(a):
+                h=a[i];i+=1
+                if not h:continue
+                width=cells(final12[hh[h]]["#clock-cells"])[0]
+                assert i+width<=len(a),(dtb,path,prop)
+                if h==gfxh:
+                    assert width==1
+                    ident=a[i];mapped=ident in gfx_map
+                    refs12.append((path,prop,hex(ident),active12(path),mapped))
+                    assert mapped or not active12(path),(dtb,path,prop,hex(ident))
+                i+=width
+    assert all(final12[gfx][k]==v for k,v in gf.items() if k!="compatible"),(dtb,"GFX original properties changed")
+    with (dest/(dtb.stem+".m12b-gfx-references.tsv")).open("w") as f:
+        w=csv.writer(f,delimiter="\t",lineterminator="\n")
+        w.writerow(["consumer","property","legacy_id","active","mapped"]);w.writerows(refs12)
+    with (dest/(dtb.stem+".m12b.dtc.log")).open("w") as err:
+        subprocess.run(["dtc","-I","dtb","-O","dts","-o",str(target),str(dtb)],stderr=err,check=True)
+        subprocess.run(["dtc","-I","dts","-O","dtb","-o",str(dtb),str(target)],stderr=err,check=True)
+    assert parse(dtb)==final12,(dtb,"M12b DT roundtrip changed properties")
+    print("M12b",dtb.name,"full GFXCC activated; active mapped references",sum(x[3] and x[4] for x in refs12),"active unmapped",sum(x[3] and not x[4] for x in refs12))
     print("M11",dtb.name,"redirects",len(m11changes),"unmapped activated-provider references",len(m11unmapped),"active",sum(x[3].startswith("ACTIVE") for x in m11unmapped))
 
     report.extend((dtb.name,*x) for x in changes)
@@ -1919,6 +2124,9 @@ NOT FLASHABLE. Trial DTBs activate CPU OSM, early GPUCC, MMCC, JPEG voters and i
 EOF
 cat > "$dest/M12A-BOOT-GATE.txt" <<'EOF'
 NOT FLASHABLE. M12a does not activate full GFXCC. Samsung's source clock votes both GX and MX; donor source votes GX only and its branch votes MX. Samsung's PLL uses the first active entry of the parsed MX class (128); donor PLL uses MIN_SVS (48). Preserve source-clock votes independently of the branch, including GDSC root-clock use. The donor's droop write is corrected to 0x0430 after CRC, following Samsung's sequence. CRC sequencing, handoff, regulator lifetime and rate transitions remain unvalidated. The M11.1 DT activation scope is unchanged.
+EOF
+cat > "$dest/M12B-BOOT-GATE.txt" <<'EOF'
+NOT FLASHABLE. Full GFXCC trial uses Samsung's source GX+MX and independent PLL MX votes read from the original tables; branch vote removed only for the opt-in Samsung node. Early GPUCC dependency explicit. CRC frequency indices corrected, checked rate/enable errors and collapse path added. The donor CRC power/reset sequence, parent rates, CCF handoff/rollback and regulator-provider operation still require hardware validation. No debug clock alias, no frequency or original regulator-table change. External PLL/audio, battery/thermal and Android runtime remain blockers. M12a audit describes pre-activation data; M12b reference report describes final trial DTBs.
 EOF
 # Refresh source manifest to include the actual activated DTS files.
 git add -A
@@ -1985,5 +2193,5 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M12a.
+# No AK3 installer or boot image is produced at M12b.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
