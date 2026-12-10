@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M14d3b2a\nstatus=ADC-TM threshold encoding and bank configuration observation trial, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M14d3b2b1\nstatus=ADC-TM bank activation preflight and shared-register policy, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -4641,6 +4641,118 @@ print("M14d3b2a ADC-TM threshold helpers and read-only configuration diagnostics
 PY
 cc -Wall -Wextra -Werror -I"$donor/drivers/thermal" "$dest/m14d3b2a-threshold-test.c" -o "$dest/m14d3b2a-threshold-test"
 "$dest/m14d3b2a-threshold-test" | tee "$dest/m14d3b2a-threshold-test.log"
+# M14d3b2b1: model a bank-safe activation plan before wiring any writes.
+# Preserve all unowned slot bytes; reject any unowned measurement because
+# the bank-wide timer, ADC setup and conversion request are shared.
+python3 - "$donor" "$samsung" "$dest" <<'PY'
+from pathlib import Path
+import sys,re
+root,old,dest=map(Path,sys.argv[1:])
+legacy=(old/"drivers/thermal/qpnp-adc-tm.c").read_text()
+for k,v in {"QPNP_BTM_CONV_REQ":0x47,"QPNP_CONV_REQ":0x52,"QPNP_ADC_TM_MEAS_INTERVAL_CTL2_MASK":0xf0,"QPNP_ADC_TM_MEAS_INTERVAL_CTL3_MASK":0x0f,"QPNP_BTM_CTL_CAL_SEL":0x30,"QPNP_BTM_CTL_HW_SETTLE_DELAY_MASK":0x0f}.items():
+    matches=re.findall(r"^#define\s+"+k+r"\s+(0x[0-9a-f]+)\b",legacy,re.M|re.I)
+    assert matches and all(int(x,16)==v for x in matches),(k,v,matches)
+fn=legacy.split("static int32_t qpnp_adc_tm_rc_check_channel_en(",1)[1].split("static int32_t qpnp_adc_tm_enable_if_channel_meas(",1)[0]
+assert re.search(r"\n\s*break;\s*\n\s*\}",fn)
+assert "QPNP_BTM_Mn_CTL(i)" in fn
+assert "adc_tm_ctl &= QPNP_BTM_Mn_MEAS_EN;" in fn
+assert "QPNP_CONV_REQ, QPNP_CONV_REQ_SET" in re.sub(r"\s+"," ",legacy)
+p=root/"drivers/thermal/gts4l-adc-tm-policy.h"
+s=p.read_text()
+assert s.count("#endif\n")==1
+s=s.replace("#endif\n",r'''/* Bank-wide activation preflight, not permission to write registers.
+ * A measurement-only unowned slot is still a bank user. Never infer
+ * bank ownership from its threshold interrupt-enable bits alone. */
+#define GTS4L_TM_THERMAL_SLOTS 0x0eU
+static inline unsigned int gts4l_tm_measuring(const unsigned char en[8])
+{
+	unsigned int i, mask=0;
+
+	for (i=0;i<8;i++)
+		if (en[i] & GTS4L_TM_MEAS)
+			mask |= 1U<<i;
+	return mask;
+}
+static inline int gts4l_tm_bank_available(const unsigned char en[8])
+{
+	return !(gts4l_tm_measuring(en) & ~GTS4L_TM_THERMAL_SLOTS);
+}
+/* These are the original thermal timer2 code zero and timer3 mask.
+ * Unknown/reserved slot bits are carried forward, not overwritten. */
+static inline unsigned char gts4l_tm_timer2(unsigned char old)
+{
+	return old & 0x0fU;
+}
+static inline int gts4l_tm_prepare(unsigned int slot, int cool, int warm,
+	const unsigned char old[8], unsigned char next[8])
+{
+	unsigned char b[8];
+	unsigned int i;
+
+	if (gts4l_tm_slot(slot,cool,warm,b))
+		return -1;
+	b[6] = (old[6] & 0xc0U) | (b[6] & 0x3fU);
+	b[7] = (old[7] & 0x7cU) | (b[7] & 0x83U);
+	for (i=0;i<8;i++)
+		next[i]=b[i];
+	return 0;
+}
+#endif
+''')
+p.write_text(s)
+(dest/"m14d3b2b1-bank-test.c").write_text(r'''#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "gts4l-adc-tm-policy.h"
+int main(void)
+{
+	unsigned int i,j,k,mask;
+	unsigned char en[8],old[8],next[8],expected[8];
+	/* Exhaustive bank ownership masks, even without interrupt enables. */
+	for (mask=0;mask<256;mask++) {
+		for(i=0;i<8;i++)
+			en[i]=(mask&(1U<<i))?0x80:0x03;
+		assert(gts4l_tm_measuring(en)==mask);
+		assert(gts4l_tm_bank_available(en)==!(mask & ~0x0eU));
+		for(i=0;i<8;i++)
+			en[i]|=3;
+		assert(gts4l_tm_measuring(en)==mask);
+		assert(gts4l_tm_bank_available(en)==!(mask & ~0x0eU));
+	}
+	for(i=0;i<256;i++)
+		assert(gts4l_tm_timer2(i)==(i&15));
+	/* Every combination of original control and enable bytes, all slots. */
+	for(i=1;i<=3;i++) {
+		assert(!gts4l_tm_slot(i,25000,85000,expected));
+		for(j=0;j<256;j++)
+			for(k=0;k<256;k++) {
+				memset(old,0xa5,sizeof(old));
+				old[6]=j;
+				old[7]=k;
+				assert(!gts4l_tm_prepare(i,25000,85000,old,next));
+				assert(!memcmp(next,expected,6));
+				assert(next[6]==((j&0xc0)|0x12));
+				assert(next[7]==((k&0x7c)|0x83));
+			}
+	}
+	memset(next,0x5a,sizeof(next));
+	memcpy(expected,next,sizeof(next));
+	for(i=0;i<8;i++) {
+		if(i<1 || i>3) {
+			assert(gts4l_tm_prepare(i,25000,85000,old,next));
+			assert(!memcmp(next,expected,8));
+		}
+	}
+	assert(gts4l_tm_prepare(1,85000,25000,old,next));
+	assert(!memcmp(next,expected,8));
+	puts("M14d3b2b1 bank ownership, timer preservation and masked slot preparation passed");
+	return 0;
+}
+''')
+print("M14d3b2b1 original HC bank controls audited; third legacy re-enable defect verified")
+PY
+cc -Wall -Wextra -Werror -I"$donor/drivers/thermal" "$dest/m14d3b2b1-bank-test.c" -o "$dest/m14d3b2b1-bank-test"
+"$dest/m14d3b2b1-bank-test" | tee "$dest/m14d3b2b1-bank-test.log"
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
 config SEC_GTS4LWIFI_PROJECT
@@ -4777,7 +4889,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14d3b2a"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14d3b2b1"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -6070,6 +6182,9 @@ EOF
 cat > "$dest/M14D3B2A-BOOT-GATE.txt" <<'EOF'
 NOT FLASHABLE. ADC-TM reverse scaling preserves original integer Celsius interpolation and 16384/1875 threshold encoding. Whole-degree inputs only; out-of-range, inverted and equal thresholds rejected. Pure slot-block encoder for slots 1-3 excludes VPH slot 0. Host tests exercise all 34 calibration points, warm/cool comparator direction, slot encoding, masked interrupts, cross-slot isolation and bank-active predicate. Read-only bank_configuration sysfs diagnostic reads configuration of all eight hardware slots; does not read IRQ status or data, and is not atomic with firmware. No DT changes, bank writes, IRQ claims, timer setup, autonomous threshold activation or ICNSS callback integration. Original HC re-enable helper reads CTL rather than EN and masks away threshold interrupt bits; do not copy that logic. Hardware slot encoding and timer semantics remain unvalidated on-device. Prior boot blockers remain.
 EOF
+cat > "$dest/M14D3B2B1-BOOT-GATE.txt" <<'EOF'
+NOT FLASHABLE. Host-only activation preflight and exhaustive mask tests. Reject any measurement-enabled unowned slot (0 or 4-7), regardless of interrupt state; preserve timer3 nibble and unowned control/enable bits in prepared thermal slot configuration. Original HC re-enable helper also unconditionally exits after first slot. Original HC enable sequence uses both 0x47 and 0x52; runtime write sequencing, ownership, voltage votes, IRQ status/acknowledgement and suspend must be reconciled before activation. No native register writes or IRQ claims added; no fabricated boot-time thresholds. Configurable-trip activation ABI and all earlier boot blockers remain. Do not boot.
+EOF
 # Refresh source manifest to include the actual activated DTS files.
 git add -A
 git diff --cached --stat > "$dest/source-diff-stat.txt"
@@ -6212,5 +6327,5 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M14d3b2a.
+# No AK3 installer or boot image is produced at M14d3b2b1.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
