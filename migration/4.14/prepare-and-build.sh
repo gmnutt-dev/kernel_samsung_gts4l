@@ -99,7 +99,7 @@ mkdir -p "$out"
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
     printf 'persistent_source_root=%s\npersistent_source_fs=%s\nram_work_root=%s\n' "$source_root" "$source_fs" "$work"
-    printf 'device=SM-T830\nstage=M17a\nstatus=Early boot diagnostic configuration and ramoops layout audit, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M17b\nstatus=Headless graphics initcall isolation, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -6303,7 +6303,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m17a"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m17b"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -6469,6 +6469,41 @@ done
 printf 'M17a original ramoops physical layout verified in all three candidate DTBs\n'
 cat > "$dest/M17A-DIAGNOSTIC-GATE.txt" <<'EOF'
 NOT FLASHABLE AS DELIVERED. First physical M16b1 boot rebooted before animation; recovery last_kmsg contained recovery bootloader log, recovery dmesg was 4.4, pstore empty. This trial disables KASLR via Kconfig (including dependent relocation/module settings as resolved by Kconfig) and adds verbose initcall logging using CMDLINE_EXTEND, not FORCE. Only donor source change for M17a is a compile-guard correction in msm-poweroff.c: DLOAD sysfs helper declarations and definitions follow QCOM_DLOAD_MODE independently of RANDOMIZE_BASE. KASLR-specific IMEM code retains its existing guards. No RAM logging region changes, no watchdog or thermal protection changes, no memory-management changes. A diagnostic trial, not a production security setting. If it still fails without logs, investigate bootloader handoff, early persistent instrumentation and reserved-memory ownership. Restore baseline KASLR before normal use. Do not assume verbose logging can capture a crash before ramoops registration. Repackage only using verified original backup, fresh payload checksums and matching AVB metadata; preserve known-good rollback and recovery.
+EOF
+# M17b: retain M17a and use the donor's native initcall blacklist.
+# Do not remove drivers or alter their dependencies, clock providers, or DT.
+cp "$out/.config" "$dest/m17b-before.config"
+scripts/config --file "$out/.config" \
+    --set-str CMDLINE "ignore_loglevel initcall_debug printk.time=1 initcall_blacklist=mdss_mdp_driver_init,mdss_dsi_driver_init,mdss_dsi_ctrl_driver_init,mdss_fb_init,mdss_dp_init,hdmi_tx_drv_init,kgsl_core_init,kgsl_3d_init"
+make O="$out" HOSTCC="gcc -fcommon" olddefconfig
+python3 - "$out" "$dest" <<'PY'
+from pathlib import Path
+import re,sys
+out,dest=map(Path,sys.argv[1:])
+def cfg(p):
+    d={}
+    for line in p.read_text().splitlines():
+        m=re.fullmatch(r"CONFIG_(\w+)=(.*)",line)
+        if m: d[m[1]]=m[2]
+        m=re.fullmatch(r"# CONFIG_(\w+) is not set",line)
+        if m: d[m[1]]="n"
+    return d
+before=cfg(dest/"m17b-before.config")
+after=cfg(out/".config")
+cmd="ignore_loglevel initcall_debug printk.time=1 initcall_blacklist=mdss_mdp_driver_init,mdss_dsi_driver_init,mdss_dsi_ctrl_driver_init,mdss_fb_init,mdss_dp_init,hdmi_tx_drv_init,kgsl_core_init,kgsl_3d_init"
+assert after.get("CMDLINE")=='"'+cmd+'"'
+assert after.get("CMDLINE_EXTEND")=="y"
+assert after.get("CMDLINE_FORCE")!="y"
+assert after.get("KALLSYMS")=="y"
+assert after.get("RANDOMIZE_BASE")=="n"
+changes=[(k,before.get(k,"absent"),after.get(k,"absent")) for k in sorted(set(before)|set(after)) if before.get(k)!=after.get(k)]
+assert [k for k,_,_ in changes]==["CMDLINE"],changes
+(dest/"m17b-config-diff.tsv").write_text("option\tbefore\tafter\n"+"\n".join("\t".join(row) for row in changes)+"\n")
+(dest/"m17b-initcall-blacklist.txt").write_text("\n".join(cmd.split("initcall_blacklist=",1)[1].split(","))+"\n")
+print("M17b config gate PASSED: only CMDLINE differs from M17a; built-in command bytes:",len(cmd))
+PY
+cat > "$dest/M17B-HEADLESS-GATE.txt" <<'EOF'
+NOT FLASHABLE AS DELIVERED. M17a physical trial remained at Samsung bootloader splash and ADB never appeared. Native initcall_blacklist skips registration of MDSS MDP, DSI, DSI controller, framebuffer, DP and HDMI drivers (if linked), and KGSL core and 3D drivers. Retain KASLR-off and verbose logging from M17a. No source changes or driver Kconfig changes for this trial; only built-in command line differs. Clock, PLL, SMMU, ION, USB, storage, watchdog and thermal drivers remain enabled; some graphics-adjacent initialization may still occur. Android services may fail without graphics. A successful headless boot or ADB appearance narrows the failure, but a failure without logs is inconclusive. Check actual bootloader command-line length plus built-in prefix is below the donor's 2048-byte limit before flashing; retain bootloader arguments. Recover pstore and previous logs immediately after trial; restore original boot image if needed.
 EOF
 # Publish requested configuration separately, before any compiler normalization.
 cp "$out/.config" "$dest/requested-kernel.config"
@@ -7970,6 +8005,30 @@ if grep -Eq '[[:space:]]__ksymtab_spm_regulator_init$' "$dest/m7-linked-symbols.
 fi
 printf 'M13c.2 SPM init function retained; exported symbol absent\n'
 cp "$out/System.map" "$dest/System.map"
+# M17b: ensure blacklist names are real linked initcall entries, not guesses.
+python3 - "$dest" <<'PY'
+from pathlib import Path
+import sys
+d=Path(sys.argv[1])
+syms={line.split()[-1] for line in (d/"System.map").read_text().splitlines() if len(line.split())>=3}
+config=(d/"kernel.config").read_text().splitlines()
+names=(d/"m17b-initcall-blacklist.txt").read_text().splitlines()
+optional={"mdss_dp_init":"CONFIG_FB_MSM_MDSS_DP_PANEL=y","hdmi_tx_drv_init":"CONFIG_FB_MSM_MDSS_HDMI_PANEL=y"}
+rows=[]
+for name in names:
+    required=name not in optional or optional[name] in config
+    linked=name in syms
+    initcall=any(s.startswith("__initcall_"+name) for s in syms)
+    if required:
+        assert linked and initcall,(name,linked,initcall)
+    if linked:
+        assert initcall,(name,"linked but not an initcall")
+    rows.append((name,str(required),str(linked),str(initcall)))
+    print("M17b blacklist:",*rows[-1])
+(d/"m17b-linked-initcalls.tsv").write_text("initcall\trequired\tlinked\tinitcall_entry\n"+"\n".join("\t".join(row) for row in rows)+"\n")
+print("M17b linked initcall gate PASSED")
+PY
+
 # Extract the embedded gzip stream directly, with CRC/EOF and both
 # kernel magic markers verified. The old tail|zcat script emitted EPIPE
 # when zcat stopped reading after the embedded member.
@@ -8480,5 +8539,5 @@ PY
 cat > "$dest/M16B1-BOOT-GATE.txt" <<'EOF'
 NOT FLASHABLE. Device-specific offline tool validates the verified 64 MiB boot backup, original v0 header, kernel/ramdisk hashes, AVB footer bounds and candidate checksum. Prints original and candidate DTB identity cells plus AVB algorithm type. Optional explicit reconstruction writes only an unsealed body with verified legacy SHA1 boot ID convention. No footer reuse, AVB signing, vbmeta alteration, boot partition writes or installer. Actual original backup not available to CI; device-specific validation must run on host. Confirm live board IDs, original AVB metadata, independently usable recovery path and hardware safety before creating a flashable test image.
 EOF
-# No AK3 installer or flashable boot image is produced at M17a.
+# No AK3 installer or flashable boot image is produced at M17b.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
