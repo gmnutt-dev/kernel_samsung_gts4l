@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M3: reproducible Samsung hardware graft onto the OnePlus CAF 4.14 kernel.
+# M4: reproducible Samsung hardware graft onto the OnePlus CAF 4.14 kernel.
 # Never flash this integration trial: compiling is not proof of board compatibility.
 set -euo pipefail
 dest="$(realpath "$1")"
@@ -98,7 +98,10 @@ import drivers/input/touchscreen/stm_fts1ba90a \
        include/linux/usb_notify.h include/linux/host_notify.h \
        include/linux/vbus_notifier.h 'include/linux/mfd/samsung/*' \
        include/linux/external_notify.h include/linux/usb_hw_param.h \
-       include/linux/usblog_proc_notify.h
+       include/linux/usblog_proc_notify.h \
+       drivers/input/sec_cmd.c drivers/soc/samsung/sec_class.c \
+       drivers/misc/sec_param.c drivers/motor/s2mu004_haptic.c \
+       include/linux/s2mu004_haptic.h
 # M1: use existing wakeup_source implementation; legacy header is a wrapper.
 # Apply narrowly scoped edits against the pinned donor and Samsung files.
 python3 - "$donor" <<'PY'
@@ -557,6 +560,73 @@ edit("drivers/video/fbdev/msm/samsung/ss_dsi_panel_common.c",
      "mdd->logd.xlog_enable = 0;",
      "/* M3: retain native 4.14 xlog policy; PBA underrun handling needs audit. */")
 PY
+# M4: link existing Samsung providers and native 4.14 support components.
+# Do not fabricate unresolved hardware functions.
+python3 - "$donor" "$samsung" <<'PY'
+from pathlib import Path
+import sys
+root, oldroot = map(Path, sys.argv[1:])
+def edit(path, old, new):
+    p = root / path
+    s = p.read_text()
+    assert s.count(old) == 1, (path, old, s.count(old))
+    p.write_text(s.replace(old, new))
+def append(path, text):
+    with (root / path).open("a") as f:
+        f.write("\n" + text + "\n")
+# Samsung class used by legacy device_create() callers, not the separate
+# sec_sysfs class. The original arch_initcall supplies the real class.
+append("drivers/input/Makefile", "obj-$(CONFIG_INPUT_TOUCHSCREEN) += sec_cmd.o")
+append("drivers/soc/Makefile", "obj-$(CONFIG_DRV_SAMSUNG) += samsung/")
+(root / "drivers/soc/samsung/Makefile").write_text("obj-$(CONFIG_DRV_SAMSUNG) += sec_class.o\n")
+append("drivers/misc/Makefile", "obj-$(CONFIG_DRV_SAMSUNG) += sec_param.o")
+# Import only the actual S2MU004 haptic provider rather than unrelated motors.
+append("drivers/Makefile", "obj-$(CONFIG_MOTOR_S2MU004) += motor/")
+(root / "drivers/motor/Makefile").write_text("obj-$(CONFIG_MOTOR_S2MU004) += s2mu004_haptic.o\n")
+append("drivers/Kconfig", 'config MOTOR_S2MU004\n\tbool "Samsung S2MU004 haptic controller"\n\tdepends on I2C && MFD_S2MU004 && ANDROID_TIMED_OUTPUT\n')
+# Original Samsung boot parameters, kept independent of donor init code.
+p = root / "init/main.c"
+src = (oldroot / "init/main.c").read_text()
+a = src.index("unsigned int is_boot_recovery;")
+b = src.index("static int lpm_check(", a)
+part = src[a:b]
+# Copy only the recovery parser and accessor, not unrelated SEC_DEBUG flags.
+a = part.index("static int __init boot_recovery(")
+append("init/main.c", "unsigned int is_boot_recovery;\nEXPORT_SYMBOL(is_boot_recovery);\n" + part[a:])
+src = (oldroot / "arch/arm64/kernel/setup.c").read_text()
+a = src.index("static int __init msm_hw_rev_setup(")
+b = src.index('early_param("androidboot.revision", msm_hw_rev_setup);', a) + len('early_param("androidboot.revision", msm_hw_rev_setup);')
+append("arch/arm64/kernel/setup.c", "unsigned int system_rev;\nEXPORT_SYMBOL(system_rev);\n" + src[a:b])
+# Expose the actual 4.14 panel command sender to Samsung extensions.
+edit("drivers/video/fbdev/msm/mdss_dsi_panel.c",
+     "static void mdss_dsi_panel_cmds_send(", "void mdss_dsi_panel_cmds_send(")
+edit("drivers/video/fbdev/msm/mdss_dsi.h", "int mdss_samsung_parse_dcs_cmds(",
+     "void mdss_dsi_panel_cmds_send(struct mdss_dsi_ctrl_pdata *, struct dsi_panel_cmds *, u32);\nint mdss_samsung_parse_dcs_cmds(")
+edit("drivers/video/fbdev/msm/mdss_mdp.c", "static char mdss_mdp_panel[MDSS_MAX_PANEL_LEN];",
+     "char mdss_mdp_panel[MDSS_MAX_PANEL_LEN];")
+# HDCP library is shared by DP and HDMI, not intrinsically HDMI-specific.
+# Build it once even when DP alone is selected. Do not enable extra hardware.
+p = root / "drivers/video/fbdev/msm/Makefile"
+s = p.read_text()
+for obj in ["mdss_hdcp_1x.o", "mdss_hdcp_2x.o"]:
+    old = "obj-$(CONFIG_FB_MSM_MDSS_HDMI_PANEL) += " + obj
+    assert s.count(old) == 1
+    s = s.replace(old, "ifneq ($(filter y m,$(CONFIG_FB_MSM_MDSS_HDMI_PANEL) $(CONFIG_FB_MSM_MDSS_DP_PANEL)),)\nobj-y += " + obj + "\nendif")
+p.write_text(s)
+# Samsung's sales-code routine leaked an allocation and could dereference
+# a missing boot parameter. Preserve its actual three-character comparison.
+p = root / "drivers/misc/sec_param.c"
+s = p.read_text()
+a = s.index("bool sales_code_is(char* str)")
+b = s.index("EXPORT_SYMBOL(sales_code_is);", a)
+s = s[:a] + """bool sales_code_is(char *str)
+{
+    return str && salescode_from_cmdline &&
+           !strncmp(salescode_from_cmdline, str, 3);
+}
+""" + s[b:]
+p.write_text(s)
+PY
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
 config SEC_GTS4LWIFI_PROJECT
@@ -653,11 +723,18 @@ scripts/config --file "$out/.config" \
     --enable PANEL_ANA38401_AMSA05RB01_WQXGA \
     --enable TOUCHSCREEN_FTS1BA90A --enable TOUCHSCREEN_SYNAPTICS_I2C_DSX2 \
     --enable INPUT_WACOM --enable EPEN_WACOM_W9019 \
+    --enable MAILBOX --enable QCOM_APCS_IPC --enable HWSPINLOCK --enable HWSPINLOCK_QCOM \
+    --enable QCOM_SMEM --enable QCOM_SMEM_STATE --enable RPMSG_QCOM_SMD \
+    --enable RPMSG_QCOM_GLINK_SMEM --enable RPMSG_QCOM_GLINK_RPM --enable MSM_RPM_SMD \
+    --enable QRTR --enable QRTR_SMD --enable QCOM_QMI_HELPERS \
+    --enable MSM_QDSP6_APRV2_RPMSG --disable MSM_QDSP6_APRV3_RPMSG \
+    --enable WCD9XXX_CODEC_CORE --enable MSM_CDC_PINCTRL --enable SND_HWDEP_ROUTING \
+    --enable ANDROID_TIMED_OUTPUT --enable MOTOR_S2MU004 \
     --enable IKCONFIG --enable IKCONFIG_PROC --enable ZRAM \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m3"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m4"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -684,9 +761,30 @@ done | tee "$dest/critical-config.txt"
 # Keep compiling independent objects after an error to expose integration blockers.
 jobs="$(nproc)"
 if (( jobs > 24 )); then jobs=24; fi
-make O="$out" HOSTCC="gcc -fcommon" -k -j"$jobs" Image.gz
+# Capture symbol providers even if linking fails; keep native config and
+# compilation diagnostics instead of blindly adding stubs.
+set +e
+make O="$out" HOSTCC="gcc -fcommon" -k -j"$jobs" Image.gz 2>&1 | tee "$dest/compile.log"
+build_rc=${PIPESTATUS[0]}
+set -e
+if (( build_rc != 0 )); then
+    python3 - "$dest/compile.log" "$dest/unresolved-symbols.txt" <<'PY'
+import re,sys
+from collections import Counter
+from pathlib import Path
+counts=Counter(re.findall(r"undefined reference to \x60([^']+)'",Path(sys.argv[1]).read_text(errors="replace")))
+Path(sys.argv[2]).write_text("".join(f"{n:5} {sym}\n" for sym,n in counts.most_common()))
+PY
+    # grep both definitions and callers in the exact migrated source.
+    # Bound output per symbol; no extra upstream fetch.
+    while read -r count symbol; do
+        printf '\n=== %s (%s references) ===\n' "$symbol" "$count"
+        git grep -n -w "$symbol" -- '*.c' '*.h' | head -n 25 || true
+    done < "$dest/unresolved-symbols.txt" > "$dest/symbol-source-matches.txt"
+    exit "$build_rc"
+fi
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M3.
+# No AK3 installer or boot image is produced at M4.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config > SHA256SUMS)
