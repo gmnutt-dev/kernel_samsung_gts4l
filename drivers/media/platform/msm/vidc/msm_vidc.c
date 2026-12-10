@@ -538,6 +538,27 @@ static inline void save_v4l2_buffer(struct v4l2_buffer *b,
 	}
 }
 
+static atomic64_t stage8h_vidc_close_failures = ATOMIC64_INIT(0);
+static atomic64_t stage8h_vidc_residual_records = ATOMIC64_INIT(0);
+static atomic64_t stage8h_vidc_residual_owned = ATOMIC64_INIT(0);
+static atomic64_t stage8h_vidc_residual_bytes = ATOMIC64_INIT(0);
+static atomic64_t stage8h_vidc_release_errors = ATOMIC64_INIT(0);
+
+static int stage8h_vidc_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE,
+		"vidc_close_failures=%lld vidc_residual_records=%lld vidc_residual_owned=%lld vidc_residual_bytes=%lld vidc_release_errors=%lld\n",
+		(long long)atomic64_read(&stage8h_vidc_close_failures),
+		(long long)atomic64_read(&stage8h_vidc_residual_records),
+		(long long)atomic64_read(&stage8h_vidc_residual_owned),
+		(long long)atomic64_read(&stage8h_vidc_residual_bytes),
+		(long long)atomic64_read(&stage8h_vidc_release_errors));
+}
+static const struct kernel_param_ops stage8h_vidc_ops = {
+	.get = stage8h_vidc_get,
+};
+module_param_cb(stage8h_vidc_stats, &stage8h_vidc_ops, NULL, 0444);
+
 static atomic64_t stage8b_vidc_rollback_planes = ATOMIC64_INIT(0);
 static atomic64_t stage8b_vidc_owned_frees = ATOMIC64_INIT(0);
 static atomic64_t stage8b_vidc_borrow_puts = ATOMIC64_INIT(0);
@@ -1542,16 +1563,19 @@ static void cleanup_instance(struct msm_vidc_inst *inst)
 		mutex_unlock(&inst->pendingq.lock);
 
 		if (msm_comm_release_scratch_buffers(inst, false)) {
+			atomic64_inc(&stage8h_vidc_release_errors);
 			dprintk(VIDC_ERR,
 				"Failed to release scratch buffers\n");
 		}
 
 		if (msm_comm_release_persist_buffers(inst)) {
+			atomic64_inc(&stage8h_vidc_release_errors);
 			dprintk(VIDC_ERR,
 				"Failed to release persist buffers\n");
 		}
 
 		if (msm_comm_release_output_buffers(inst)) {
+			atomic64_inc(&stage8h_vidc_release_errors);
 			dprintk(VIDC_ERR,
 				"Failed to release output buffers\n");
 		}
@@ -1642,11 +1666,30 @@ int msm_vidc_close(void *instance)
 		rc = msm_comm_try_state(inst, MSM_VIDC_CORE_UNINIT);
 	else
 		rc = msm_comm_force_cleanup(inst);
-	if (rc)
+	if (rc) {
+		atomic64_inc(&stage8h_vidc_close_failures);
 		dprintk(VIDC_ERR,
 			"Failed to move video instance to uninit state\n");
+	}
 
 	msm_comm_session_clean(inst);
+	/* Count remaining records before the ION client disappears.
+	 * This is diagnostic only: firmware quiescence is not established
+	 * by a failed close or by dropping the software session handle.
+	 */
+	mutex_lock(&inst->registeredbufs.lock);
+	list_for_each_entry(bi, &inst->registeredbufs.list, list) {
+		int plane;
+		atomic64_inc(&stage8h_vidc_residual_records);
+		for (plane = 0; plane < min(bi->num_planes, VIDEO_MAX_PLANES); plane++) {
+			if (bi->mapped[plane] && bi->handle[plane]) {
+				atomic64_inc(&stage8h_vidc_residual_owned);
+				atomic64_add(bi->handle[plane]->size,
+					&stage8h_vidc_residual_bytes);
+			}
+		}
+	}
+	mutex_unlock(&inst->registeredbufs.lock);
 	msm_smem_delete_client(inst->mem_client);
 
 	for (i = 0; i < MAX_PORT_NUM; i++) {
