@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M12b\nstatus=Samsung dual-rail GFXCC provider activation trial, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M13a\nstatus=LNBB2 audio clock integration and external display PLL audit trial, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -1366,6 +1366,104 @@ edit("\tenable_gfx_crc(base);",
 p.write_text(s)
 print("M12b Samsung GPU source dual-rail and PLL voltage voting implemented; CRC indices corrected")
 PY
+# M13a: the board's only external audio clock is a parented dummy
+# LNBB2 wrapper, with no GPIO or pinctrl. Implement just that interface
+# using CCF, not the legacy audio provider's unrelated GPIO/AFE clocks.
+python3 - "$donor" "$samsung" <<'PY'
+from pathlib import Path
+import sys,re
+root,old=map(Path,sys.argv[1:])
+legacy=(old/"sound/soc/codecs/audio-ext-clk.c").read_text()
+assert "audio_pmi_lnbb_clk.c.parent = audio_clk;" in legacy
+assert "audio_pmi_lnbb_clk.gpio = -EINVAL;" in legacy
+assert re.search(r"static struct audio_ext_pmi_clk audio_pmi_lnbb_clk\s*=\s*\{.*?\.ops\s*=\s*&clk_ops_dummy",legacy,re.S)
+hdr=(old/"include/dt-bindings/clock/audio-ext-clk.h").read_text()
+assert re.search(r"#define\s+clk_audio_pmi_lnbb_clk\s+0x57312343\b",hdr)
+p=root/"drivers/clk/qcom/gts4l-audio-lnbb.c"
+assert not p.exists()
+p.write_text("""/* Samsung GTS4L LNBB2 audio reference clock, CCF migration. */
+#include <linux/clk.h>
+#include <linux/clk-provider.h>
+#include <linux/err.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/slab.h>
+
+static struct clk_hw *gts4l_lnbb_get(struct of_phandle_args *spec, void *data)
+{
+	if (spec->args_count != 1 || spec->args[0] != 0x57312343)
+		return ERR_PTR(-EINVAL);
+	return data;
+}
+
+static int gts4l_lnbb_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct clk *parent;
+	struct clk_fixed_factor *factor;
+	struct clk_init_data init = {};
+	const char *parent_name;
+	int ret;
+
+	parent = devm_clk_get(dev, "osr_clk");
+	if (IS_ERR(parent))
+		return PTR_ERR(parent);
+	parent_name = __clk_get_name(parent);
+	if (!parent_name)
+		return -EINVAL;
+
+	factor = devm_kzalloc(dev, sizeof(*factor), GFP_KERNEL);
+	if (!factor)
+		return -ENOMEM;
+	init.name = "audio_ext_pmi_lnbb_clk";
+	init.ops = &clk_fixed_factor_ops;
+	init.parent_names = &parent_name;
+	init.num_parents = 1;
+	/* The old wrapper has no programmable rate or independent gate. */
+	factor->mult = 1;
+	factor->div = 1;
+	factor->hw.init = &init;
+	ret = devm_clk_hw_register(dev, &factor->hw);
+	if (ret)
+		return ret;
+	return devm_of_clk_add_hw_provider(dev, gts4l_lnbb_get, &factor->hw);
+}
+
+static const struct of_device_id gts4l_lnbb_match[] = {
+	{ .compatible = "samsung,gts4l-audio-lnbb" },
+	{}
+};
+static struct platform_driver gts4l_lnbb_driver = {
+	.probe = gts4l_lnbb_probe,
+	.driver = {
+		.name = "gts4l-audio-lnbb",
+		.of_match_table = gts4l_lnbb_match,
+	},
+};
+builtin_platform_driver(gts4l_lnbb_driver);
+""")
+mk=root/"drivers/clk/qcom/Makefile"
+mk.write_text(mk.read_text()+"\nobj-$(CONFIG_SEC_GTS4LWIFI_PROJECT) += gts4l-audio-lnbb.o\n")
+# DP provider must propagate actual registration errors, rather than
+# claiming success when the consumer cannot resolve its clocks.
+p=root/"drivers/clk/qcom/mdss/mdss-dp-pll-10nm.c"
+s=p.read_text()
+a='pr_debug("%s SUCCESS\\n", __func__);\n\t}\n\treturn 0;\nclk_reg_fail:'
+assert s.count(a)==1
+s=s.replace(a,'pr_debug("%s SUCCESS\\n", __func__);\n\t}\n\treturn rc;\nclk_reg_fail:')
+p.write_text(s)
+# Cross-check the legacy lane offsets and all shared register definitions
+# used to construct the later DP resource mapping.
+h=(old/"drivers/clk/msm/mdss/mdss-dp-pll-8998.h").read_text()
+u=(root/"drivers/clk/qcom/mdss/mdss-dp-pll-10nm-util.c").read_text()
+def defs(t):
+    return {k:int(v,16) for k,v in re.findall(r"^#define\s+(\w+)\s+(0x[0-9a-fA-F]+)\b",t,re.M)}
+a,b=defs(h),defs(u)
+assert a["QSERDES_TX0_OFFSET"]==0x400 and a["QSERDES_TX1_OFFSET"]==0x800
+common={k for k in a.keys() & b.keys() if k.startswith("TXn_")}
+assert len(common)>=20 and all(a[k]==b[k] for k in common)
+print("M13a DP lane offsets and",len(common),"shared TX register definitions verified; provider errors propagated")
+PY
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
 config SEC_GTS4LWIFI_PROJECT
@@ -1499,7 +1597,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m12b"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m13a"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -2105,6 +2203,69 @@ for dtb in sorted(dest.glob("*.dtb")):
         subprocess.run(["dtc","-I","dts","-O","dtb","-o",str(dtb),str(target)],stderr=err,check=True)
     assert parse(dtb)==final12,(dtb,"M12b DT roundtrip changed properties")
     print("M12b",dtb.name,"full GFXCC activated; active mapped references",sum(x[3] and x[4] for x in refs12),"active unmapped",sum(x[3] and not x[4] for x in refs12))
+    # M13a: preserve the external audio wrapper and its original hash,
+    # while using the actual native RPM LNBB2 resource as parent.
+    audio="/soc/audio_ext_clk_lnbb"
+    dp="/soc/qcom,mdss_dp_pll@c011000"
+    hdmi="/soc/qcom,mdss_hdmi_pll@0xc9a0600"
+    ap=final12[audio]
+    assert ap["compatible"]==b"qcom,audio-ref-clk\0"
+    assert ap["clock-names"]==b"osr_clk\0" and "qcom,node_has_rpm_clock" in ap
+    assert not any(k.startswith("pinctrl") or "gpio" in k for k in ap)
+    assert cells(ap["#clock-cells"])==[1]
+    assert cells(ap["clocks"])==[ch,rpmmap[0xf83e6387]],(dtb,"LNBB2 native RPM parent")
+    assert any(r["legacy_id"]=="0xf83e6387" and r["native_symbol"]=="RPM_SMD_LN_BB_CLK2" for r in read("m9-cross-provider-clock-map.tsv"))
+    audioh=cells(ap["phandle"])[0]
+    refs13=[]
+    for path,props in final12.items():
+        for prop in ("clocks","assigned-clocks","assigned-clock-parents"):
+            if prop not in props:continue
+            aa=cells(props[prop]);i=0
+            while i<len(aa):
+                h=aa[i];i+=1
+                if not h:continue
+                width=cells(final12[hh[h]]["#clock-cells"])[0]
+                assert i+width<=len(aa),(dtb,path,prop)
+                if h==audioh:
+                    assert width==1 and aa[i]==0x57312343,(dtb,path,prop,aa[i])
+                    refs13.append((path,prop,hex(aa[i]),active12(path)))
+                i+=width
+    assert refs13
+    put(audio,"compatible","samsung,gts4l-audio-lnbb",typ="s")
+    # External DP and HDMI keep their original binding pending migration.
+    dp_props=final12[dp];hdmi_props=final12[hdmi]
+    assert dp_props["compatible"]==b"qcom,mdss_dp_pll_8998\0"
+    assert cells(dp_props["reg"])==[0xc011c00,0x190,0xc011000,0x910,0xc8c2300,8]
+    assert dp_props["reg-names"]==b"pll_base\0phy_base\0gdsc_base\0"
+    assert hdmi_props["compatible"]==b"qcom,mdss_hdmi_pll_8998\0"
+    assert cells(hdmi_props["reg"])==[0xc9a0600,0xb10,0xc9a1200,0xe4,0xc8c2300,8]
+    assert 0x800+0xf0+4<=0x910
+    dp_src=(root/"drivers/clk/qcom/mdss/mdss-dp-pll-10nm.c").read_text()
+    assert re.search(r"static struct clk_fixed_factor dp_phy_pll_link_clk\s*=\s*\{\s*\.div\s*=\s*10",dp_src)
+    assert "!pll_res->ln_tx0_base || !pll_res->ln_tx1_base" in dp_src
+    assert '"dp_phy_pll_link_clk"' in dp_src and '"dp_phy_pll_vco_div_clk"' in dp_src
+    mm_src=(root/"drivers/clk/qcom/mmcc-msm8998.c").read_text()
+    assert '"dp_link_clk_divsel_ten"' in mm_src and '"dp_vco_divided_clk_src_mux"' in mm_src
+    with (dest/(dtb.stem+".m13a-external-clock-audit.tsv")).open("w") as f:
+        w=csv.writer(f,delimiter="\t",lineterminator="\n")
+        w.writerow(["provider","finding","status"])
+        for path,prop,ident,act in refs13:
+            w.writerow(["LNBB2 audio",f"{path} {prop} {ident} active={act}","native CCF wrapper; RPM parent retained"])
+        w.writerows([
+            ["DP","legacy divide 5 vs native divide 10","must preserve actual link/crypto rates"],
+            ["DP","TX0 0xc011400, TX1 0xc011800 within existing PHY span; shared offsets verified","candidate subregions; not activated"],
+            ["DP","MMCC parent names differ from registered native names","resolve before activation"],
+            ["HDMI","legacy MSM8998 PLL has no matching native donor driver","port original hardware; do not substitute 28LPM"],
+        ])
+    final13=parse(dtb)
+    assert final13[dp]==dp_props and final13[hdmi]==hdmi_props
+    assert {k:v for k,v in final13[audio].items() if k!="compatible"}=={k:v for k,v in ap.items() if k!="compatible"}
+    assert all(final13[p]==v for p,v in final12.items() if p!=audio),(dtb,"unrelated DT change")
+    with (dest/(dtb.stem+".m13a.dtc.log")).open("w") as err:
+        subprocess.run(["dtc","-I","dtb","-O","dts","-o",str(target),str(dtb)],stderr=err,check=True)
+        subprocess.run(["dtc","-I","dts","-O","dtb","-o",str(dtb),str(target)],stderr=err,check=True)
+    assert parse(dtb)==final13,(dtb,"M13a DT roundtrip changed properties")
+    print("M13a",dtb.name,"LNBB2 audio CCF wrapper activated; references",len(refs13),"DP and HDMI audit retained")
     print("M11",dtb.name,"redirects",len(m11changes),"unmapped activated-provider references",len(m11unmapped),"active",sum(x[3].startswith("ACTIVE") for x in m11unmapped))
 
     report.extend((dtb.name,*x) for x in changes)
@@ -2127,6 +2288,9 @@ NOT FLASHABLE. M12a does not activate full GFXCC. Samsung's source clock votes b
 EOF
 cat > "$dest/M12B-BOOT-GATE.txt" <<'EOF'
 NOT FLASHABLE. Full GFXCC trial uses Samsung's source GX+MX and independent PLL MX votes read from the original tables; branch vote removed only for the opt-in Samsung node. Early GPUCC dependency explicit. CRC frequency indices corrected, checked rate/enable errors and collapse path added. The donor CRC power/reset sequence, parent rates, CCF handoff/rollback and regulator-provider operation still require hardware validation. No debug clock alias, no frequency or original regulator-table change. External PLL/audio, battery/thermal and Android runtime remain blockers. M12a audit describes pre-activation data; M12b reference report describes final trial DTBs.
+EOF
+cat > "$dest/M13A-BOOT-GATE.txt" <<'EOF'
+NOT FLASHABLE. M13a integrates only the board-specific LNBB2 audio wrapper using native CCF and the existing RPM LNBB2 parent; original consumer phandle/hash is unchanged. DP native provider registration errors now propagate. DP /5 versus /10, MMCC parent names, PHY subregions and rate/power sequencing require reconciliation before activation. HDMI requires the real MSM8998 PLL implementation. Battery/thermal and Android runtime remain unverified.
 EOF
 # Refresh source manifest to include the actual activated DTS files.
 git add -A
@@ -2193,5 +2357,5 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M12b.
+# No AK3 installer or boot image is produced at M13a.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
