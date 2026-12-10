@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M14d2b1\nstatus=Samsung CPU thermal hotplug policy trial, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M14d2b2a\nstatus=Samsung cold restriction policy and secure reset audit, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -2945,6 +2945,89 @@ assert "gts4l-core-thermal.o" not in p.read_text()
 p.write_text(p.read_text()+"\nobj-$(CONFIG_SEC_GTS4LWIFI_PROJECT) += gts4l-core-thermal.o\n")
 print("M14d2b1 Samsung CPU hotplug thresholds and native device hotplug policy generated")
 PY
+# M14d2b2a: verify exact legacy cold restriction semantics against the
+# native provider APIs. Keep votes and secure firmware invocation disabled
+# until provider availability and safe arbitration are established.
+python3 - "$donor" "$samsung" "$dest" <<'PY'
+from pathlib import Path
+import sys,re
+root,old,dest=map(Path,sys.argv[1:])
+legacy=(old/"drivers/thermal/msm_thermal.c").read_text()
+rpm=(root/"drivers/regulator/rpm-smd-regulator.c").read_text()
+cpr=(root/"drivers/regulator/cpr3-regulator.c").read_text()
+scm=(root/"drivers/soc/qcom/scm.c").read_text()
+hdr=(root/"include/soc/qcom/scm.h").read_text()
+cpu=(root/"drivers/cpufreq/cpufreq.c").read_text()
+checks=[
+ ("legacy cold enable",legacy,"temp <=  msm_thermal_info.vdd_rstr_temp_degC"),
+ ("legacy warm release",legacy,"temp > msm_thermal_info.vdd_rstr_temp_hyst_degC"),
+ ("legacy voltage vote",legacy,"regulator_set_voltage(r->reg, r->levels[level],"),
+ ("legacy voltage release",legacy,"regulator_set_voltage(r->reg, r->min_level,"),
+ ("legacy CPU floor",legacy,"update_cpu_min_freq_all(r, r->levels[level])"),
+ ("legacy secure command",legacy,"#define THERM_SECURE_BITE_CMD 8"),
+ ("legacy secure guard",legacy,"if (!scm_is_secure_device())"),
+ ("native RPM floor level",rpm,'if (of_property_read_bool(node, "qcom,use-voltage-floor-level"))'),
+ ("native RPM floor index",rpm,"reg->voltage_index = RPM_REGULATOR_PARAM_FLOOR_LEVEL;"),
+ ("native CPR corner",cpr,"corner -= CPR3_CORNER_OFFSET;"),
+ ("native SCM availability",scm,"int scm_is_call_available(u32 svc_id, u32 cmd_id)"),
+ ("native SCM secure guard",scm,"bool scm_is_secure_device(void)"),
+ ("native SCM atomic",scm,"int scm_call2_atomic(u32 fn_id, struct scm_desc *desc)"),
+ ("native CPU policy notifier",cpu,"CPUFREQ_ADJUST, new_policy"),
+ ("native CPU policy verification",cpu,"ret = cpufreq_driver->verify(new_policy);"),
+]
+for label,src,needle in checks:
+    assert needle in src,(label,needle)
+assert re.search(r"#define\s+SCM_SVC_BOOT\s+0x1\b",hdr)
+(dest/"m14d2b2a-native-api-audit.tsv").write_text("check\tstatus\n"+"\n".join(label+"\tverified source" for label,_,_ in checks)+"\n")
+# Pure policy function, shared between kernel source and host test.
+# Values are millidegrees C. Unknown data can never release an existing
+# vote or authorize a normal-temperature assumption at startup.
+thermal=root/"drivers/thermal"
+(thermal/"gts4l-cold-policy.h").write_text(r'''/* SPDX-License-Identifier: GPL-2.0 */
+#ifndef GTS4L_COLD_POLICY_H
+#define GTS4L_COLD_POLICY_H
+enum gts4l_cold_state {
+	GTS4L_COLD_UNKNOWN,
+	GTS4L_COLD_OFF,
+	GTS4L_COLD_ON
+};
+static inline enum gts4l_cold_state gts4l_cold_next(
+	enum gts4l_cold_state prev, unsigned int count,
+	unsigned int valid, int lowest)
+{
+	if (valid && lowest <= 5000)
+		return GTS4L_COLD_ON;
+	if (count && valid == count && lowest > 10000)
+		return GTS4L_COLD_OFF;
+	return prev;
+}
+#endif
+''')
+test=dest/"m14d2b2a-cold-policy-test.c"
+test.write_text(r'''#include <assert.h>
+#include <stdio.h>
+#include "gts4l-cold-policy.h"
+int main(void)
+{
+	assert(gts4l_cold_next(GTS4L_COLD_UNKNOWN,20,0,0)==GTS4L_COLD_UNKNOWN);
+	assert(gts4l_cold_next(GTS4L_COLD_UNKNOWN,20,19,20000)==GTS4L_COLD_UNKNOWN);
+	assert(gts4l_cold_next(GTS4L_COLD_UNKNOWN,20,20,10001)==GTS4L_COLD_OFF);
+	assert(gts4l_cold_next(GTS4L_COLD_UNKNOWN,20,1,5000)==GTS4L_COLD_ON);
+	assert(gts4l_cold_next(GTS4L_COLD_OFF,20,20,5001)==GTS4L_COLD_OFF);
+	assert(gts4l_cold_next(GTS4L_COLD_OFF,20,20,5000)==GTS4L_COLD_ON);
+	assert(gts4l_cold_next(GTS4L_COLD_ON,20,20,10000)==GTS4L_COLD_ON);
+	assert(gts4l_cold_next(GTS4L_COLD_ON,20,19,20000)==GTS4L_COLD_ON);
+	assert(gts4l_cold_next(GTS4L_COLD_ON,20,20,10001)==GTS4L_COLD_OFF);
+	assert(gts4l_cold_next(GTS4L_COLD_ON,20,0,0)==GTS4L_COLD_ON);
+	assert(gts4l_cold_next(GTS4L_COLD_OFF,20,1,-1000)==GTS4L_COLD_ON);
+	puts("M14d2b2a cold policy: 11/11 host boundary and fault cases passed");
+	return 0;
+}
+''')
+print("M14d2b2a native RPM/CPR/SCM/cpufreq source interfaces audited; no votes enabled")
+PY
+cc -Wall -Wextra -Werror -I"$donor/drivers/thermal" "$dest/m14d2b2a-cold-policy-test.c" -o "$dest/m14d2b2a-cold-policy-test"
+"$dest/m14d2b2a-cold-policy-test" | tee "$dest/m14d2b2a-cold-policy-test.log"
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
 config SEC_GTS4LWIFI_PROJECT
@@ -3080,7 +3163,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14d2b1"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14d2b2a"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -4069,6 +4152,43 @@ for dtb in sorted(dest.glob("*.dtb")):
         subprocess.run(["dtc","-I","dts","-O","dtb","-o",str(dtb),str(target)],stderr=err,check=True)
     assert parse(dtb)==final14d2b1,(dtb,"M14d2b1 DT roundtrip changed properties")
     print("M14d2b1",dtb.name,"8 original CPU sensor associations; 7 eligible hotplug CPUs; 70/60C and 105/85C trial thresholds")
+    # Validate original provider identities and preserve all raw policy
+    # values. The legacy property names call these microvolts, but RPM
+    # floor levels and CPR corner IDs are not physical voltages.
+    v=final14d2b1[thermal_path]
+    assert cells(v["qcom,vdd-restriction-temp"])==[5]
+    assert cells(v["qcom,vdd-restriction-temp-hysteresis"])==[10]
+    assert "qcom,vdd-restriction-sensor-id" not in v
+    assert "qcom,disable-vdd-rstr" not in v
+    hmap={cells(props["phandle"])[0]:p for p,props in final14d2b1.items() if "phandle" in props}
+    dig=hmap[cells(v["vdd-dig-supply"])[0]]
+    gfx=hmap[cells(v["vdd-gfx-supply"])[0]]
+    dp=final14d2b1[dig];gp=final14d2b1[gfx]
+    assert dp["regulator-name"]==b"pm8998_s1_floor_level\0"
+    assert dp["qcom,use-voltage-floor-level"]==b""
+    assert cells(dp["regulator-min-microvolt"])==[16]
+    assert cells(dp["regulator-max-microvolt"])==[384]
+    assert cells(gp["regulator-min-microvolt"])==[1]
+    assert cells(gp["regulator-max-microvolt"])==[8]
+    assert len(cells(gp["qcom,corner-frequencies"]))==8
+    expected=[("vdd-dig",[256,384,384],0,dig,"RPM floor level"),("vdd-gfx",[5,6,6],1,gfx,"CPR corner"),("vdd-apps",[1248000],0,"CPU policies","kHz minimum")]
+    rows=[]
+    for name,levels,minimum,provider,units in expected:
+        p=thermal_path+"/qcom,"+name+"-rstr"
+        props=final14d2b1[p]
+        assert props["qcom,vdd-rstr-reg"]==name.encode()+b"\0"
+        assert cells(props["qcom,levels"])==levels
+        if name=="vdd-apps":
+            assert props["qcom,freq-req"]==b""
+        else:
+            assert cells(props["qcom,min-level"])==[minimum]
+        rows.append((name,provider,units,",".join(map(str,levels)),minimum,"audit only"))
+    with (dest/(dtb.stem+".m14d2b2a-cold-rails.tsv")).open("w") as f:
+        w=csv.writer(f,delimiter="\t",lineterminator="\n")
+        w.writerow(["rail","provider","units","levels","legacy_release_min","status"])
+        w.writerows(rows)
+    assert parse(dtb)==final14d2b1
+    print("M14d2b2a",dtb.name,"3 cold restriction rails audited; all 20 TSENS; enable <=5C, release >10C; no votes activated")
     print("M11",dtb.name,"redirects",len(m11changes),"unmapped activated-provider references",len(m11unmapped),"active",sum(x[3].startswith("ACTIVE") for x in m11unmapped))
 
     report.extend((dtb.name,*x) for x in changes)
@@ -4124,6 +4244,9 @@ NOT FLASHABLE. Native TSENS resource split and 20 original client names mapped t
 EOF
 cat > "$dest/M14D2B1-BOOT-GATE.txt" <<'EOF'
 NOT FLASHABLE. M14d2b1 audits original CPU->limits-info->sensor links and introduces native device-hotplug trial at original 70/60C aggregate and 105/85C per-core hysteresis, 100ms freezable polling, independent reasons, boot CPU excluded, only own successful offline transitions eligible for recovery, incomplete readings block recovery. Continuous aggregate policy is a conservative trial departure from original boot-polling-to-userspace transition; no thermal hotplug veto against external re-online, and arbitration with core_ctl/userspace, zone lifetimes, startup, suspend and thermal hardware behavior still need testing. Frequency flags are absent in original CPU limit nodes; no new frequency or voltage votes. Original secure bite, cold voltage restrictions, hardware limits, PMIC alarms and ADC-TM remain unported. Do not boot.
+EOF
+cat > "$dest/M14D2B2A-BOOT-GATE.txt" <<'EOF'
+NOT FLASHABLE. Source and DT audit verifies original all-TSENS 5C enable / >10C release, PM8998 S1 RPM floor level 256, GPU CPR corner 5, and CPU minimum frequency 1248000 kHz. Original release values are 0,1,0 respectively; RPM provider constraint starts at level 16. No votes activated. Host policy test checks exact boundaries, unknown startup and invalid-sample release prevention. Native SCM service 1 command 8 atomic interface exists in source, but secure-device check and firmware availability/runtime semantics, Samsung reset counters/debug upload, and emergency fallback are unresolved; no secure call issued. CPU minimum frequency arbitration, provider probe and release semantics require further validation before activation. Existing critical shutdown and hotplug trial retained. Do not boot.
 EOF
 # Refresh source manifest to include the actual activated DTS files.
 git add -A
@@ -4242,5 +4365,5 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M14d2b1.
+# No AK3 installer or boot image is produced at M14d2b2a.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
