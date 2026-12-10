@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M5: reproducible Samsung hardware graft onto the OnePlus CAF 4.14 kernel.
+# M6: reproducible Samsung hardware graft onto the OnePlus CAF 4.14 kernel.
 # Never flash this integration trial: compiling is not proof of board compatibility.
 set -euo pipefail
 dest="$(realpath "$1")"
@@ -583,7 +583,7 @@ append("drivers/misc/Makefile", "obj-$(CONFIG_DRV_SAMSUNG) += sec_param.o")
 # Import only the actual S2MU004 haptic provider rather than unrelated motors.
 append("drivers/Makefile", "obj-$(CONFIG_MOTOR_S2MU004) += motor/")
 (root / "drivers/motor/Makefile").write_text("obj-$(CONFIG_MOTOR_S2MU004) += s2mu004_haptic.o\n")
-append("drivers/Kconfig", 'config MOTOR_S2MU004\n\tbool "Samsung S2MU004 haptic controller"\n\tdepends on I2C && MFD_S2MU004 && ANDROID_TIMED_OUTPUT\n')
+append("drivers/Kconfig", 'config MOTOR_S2MU004\n\tbool "Samsung S2MU004 haptic controller"\n\tdepends on I2C && MFD_S2MU004\n')
 # Original Samsung boot parameters, kept independent of donor init code.
 p = root / "init/main.c"
 src = (oldroot / "init/main.c").read_text()
@@ -660,6 +660,227 @@ assert s.count(old) == 2
 s = s.replace(old, "\tdevice_destroy(sec_class, devt);")
 p.write_text(s)
 PY
+# M6: bridge Samsung USB notifications to the donor's native extcon state
+# machine, and restore the remaining real hardware provider.
+python3 - "$donor" <<'PY'
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+def edit(path, old, new):
+    p = root / path
+    s = p.read_text()
+    assert s.count(old) == 1, (path, old, s.count(old))
+    p.write_text(s.replace(old, new))
+# Samsung notifier supplies connector state, speed restriction and polarity
+# via the same API used by the native Qualcomm DWC3 driver.
+p = "drivers/usb/notify/usb_notifier_qcom.c"
+edit(p, "#include <linux/usb_notify.h>", "#include <linux/usb_notify.h>\n#include <linux/extcon.h>\n#include <linux/mutex.h>")
+edit(p, """extern int dwc_msm_vbus_event(bool enable);
+extern int dwc_msm_id_event(bool enable);
+extern void dwc3_max_speed_setting(int speed);
+
+extern void set_ncm_ready(bool ready);""", """/* Samsung's terminal-mode NCM notification has no donor equivalent. */
+static bool gts4l_usb_highspeed_only;
+""")
+edit(p, "\tint disable_control_en;\n};", "\tint disable_control_en;\n\tstruct extcon_dev *extcon;\n\tint polarity_gpio;\n};")
+edit(p, "#ifdef CONFIG_OF\nstatic void of_get_usb_redriver_dt", """
+static const unsigned int gts4l_usb_cables[] = {
+    EXTCON_USB, EXTCON_USB_HOST, EXTCON_NONE,
+};
+static DEFINE_MUTEX(gts4l_connector_lock);
+
+static int gts4l_set_connector(unsigned int id, bool enable)
+{
+    struct otg_notify *notify = get_otg_notify();
+    struct usb_notifier_platform_data *pdata;
+    union extcon_property_value val;
+    unsigned int other = id == EXTCON_USB ? EXTCON_USB_HOST : EXTCON_USB;
+    int rc = 0;
+    if (!notify)
+        return -ENODEV;
+    mutex_lock(&gts4l_connector_lock);
+    pdata = get_notify_data(notify);
+    if (!pdata || !pdata->extcon) {
+        rc = -ENODEV;
+        goto out;
+    }
+    if (enable) {
+        /* A role transition must detach the previous role first. */
+        rc = extcon_set_state_sync(pdata->extcon, other, false);
+        if (rc)
+            goto out;
+        val.intval = !READ_ONCE(gts4l_usb_highspeed_only);
+        rc = extcon_set_property(pdata->extcon, id, EXTCON_PROP_USB_SS, val);
+        if (rc)
+            goto out;
+        val.intval = gpio_get_value_cansleep(pdata->polarity_gpio);
+        if (val.intval < 0) {
+            rc = val.intval;
+            goto out;
+        }
+        rc = extcon_set_property(pdata->extcon, id, EXTCON_PROP_USB_TYPEC_POLARITY, val);
+        if (rc)
+            goto out;
+    }
+    rc = extcon_set_state_sync(pdata->extcon, id, enable);
+out:
+    mutex_unlock(&gts4l_connector_lock);
+    return rc;
+}
+
+#ifdef CONFIG_OF
+static void of_get_usb_redriver_dt""")
+pfile = root / p
+s = pfile.read_text()
+assert s.count("dwc3_max_speed_setting(usb_status.sub3);") == 2
+s = s.replace("dwc3_max_speed_setting(usb_status.sub3);",
+              "WRITE_ONCE(gts4l_usb_highspeed_only, usb_status.sub3 == 1);")
+pfile.write_text(s)
+edit(p, """	dwc_msm_vbus_event(enable);
+
+	if(!enable)
+		set_ncm_ready(false);
+
+	return 0;""", "\treturn gts4l_set_connector(EXTCON_USB, enable);")
+edit(p, """	dwc_msm_id_event(enable);
+	return 0;""", "\treturn gts4l_set_connector(EXTCON_USB_HOST, enable);")
+edit(p, "\tsec_otg_notify.redriver_en_gpio = pdata->gpio_redriver_en;", """
+    if (!pdata)
+        return -EINVAL;
+    pdata->polarity_gpio = of_get_named_gpio(pdev->dev.of_node,
+                                             "samsung,polarity-gpio", 0);
+    if (!gpio_is_valid(pdata->polarity_gpio))
+        return pdata->polarity_gpio < 0 ? pdata->polarity_gpio : -EINVAL;
+    /* GPIO is already owned/configured by the Samsung board's pin control.
+     * Only sample its level, as in the original 4.4 controller. */
+    pdata->extcon = devm_extcon_dev_allocate(&pdev->dev, gts4l_usb_cables);
+    if (IS_ERR(pdata->extcon))
+        return PTR_ERR(pdata->extcon);
+    ret = devm_extcon_dev_register(&pdev->dev, pdata->extcon);
+    if (ret)
+        return ret;
+    ret = extcon_set_property_capability(pdata->extcon, EXTCON_USB,
+                                         EXTCON_PROP_USB_SS);
+    ret |= extcon_set_property_capability(pdata->extcon, EXTCON_USB_HOST,
+                                          EXTCON_PROP_USB_SS);
+    ret |= extcon_set_property_capability(pdata->extcon, EXTCON_USB,
+                                          EXTCON_PROP_USB_TYPEC_POLARITY);
+    ret |= extcon_set_property_capability(pdata->extcon, EXTCON_USB_HOST,
+                                          EXTCON_PROP_USB_TYPEC_POLARITY);
+    if (ret)
+        return -EINVAL;
+	sec_otg_notify.redriver_en_gpio = pdata->gpio_redriver_en;""")
+# Withdraw provider before devres releases it. Existing notifier unregisters
+# are kept; outstanding OTG callbacks are serialized against withdrawal.
+edit(p, "#endif\n\treturn 0;\n}\n\n#ifdef CONFIG_OF\nstatic const struct of_device_id usb_notifier_dt_ids[]", """#endif
+    mutex_lock(&gts4l_connector_lock);
+    if (pdata) {
+        extcon_set_state_sync(pdata->extcon, EXTCON_USB, false);
+        extcon_set_state_sync(pdata->extcon, EXTCON_USB_HOST, false);
+        pdata->extcon = NULL;
+    }
+    set_notify_data(&sec_otg_notify, NULL);
+    mutex_unlock(&gts4l_connector_lock);
+\treturn 0;
+}
+
+#ifdef CONFIG_OF
+static const struct of_device_id usb_notifier_dt_ids[]""")
+# Expose the actual controller state for Samsung CCIC queries. The pointer
+# is published only after successful probe, cleared before remove. Query
+# under a spinlock so an early CCIC event cannot race a freed controller.
+p = "drivers/usb/dwc3/dwc3-msm.c"
+edit(p, "static int dwc3_msm_probe(struct platform_device *pdev)", """
+static DEFINE_SPINLOCK(gts4l_dwc_lock);
+static struct dwc3_msm *gts4l_dwc;
+int dwc3_msm_is_suspended(void)
+{
+    unsigned long flags;
+    int suspended = 1;
+    spin_lock_irqsave(&gts4l_dwc_lock, flags);
+    if (gts4l_dwc)
+        suspended = pm_runtime_suspended(gts4l_dwc->dev);
+    spin_unlock_irqrestore(&gts4l_dwc_lock, flags);
+    return suspended;
+}
+EXPORT_SYMBOL(dwc3_msm_is_suspended);
+int dwc3_msm_is_host_highspeed(void)
+{
+    unsigned long flags;
+    int highspeed = 0;
+    spin_lock_irqsave(&gts4l_dwc_lock, flags);
+    if (gts4l_dwc) {
+        struct dwc3 *dwc = platform_get_drvdata(gts4l_dwc->dwc3);
+        if (dwc)
+            highspeed = READ_ONCE(dwc->maximum_speed) == USB_SPEED_HIGH;
+    }
+    spin_unlock_irqrestore(&gts4l_dwc_lock, flags);
+    return highspeed;
+}
+EXPORT_SYMBOL(dwc3_msm_is_host_highspeed);
+
+static int dwc3_msm_probe(struct platform_device *pdev)""")
+edit(p, "\tdevice_create_file(&pdev->dev, &dev_attr_bus_vote);\n\n\treturn 0;", """	device_create_file(&pdev->dev, &dev_attr_bus_vote);
+    spin_lock_irq(&gts4l_dwc_lock);
+    gts4l_dwc = mdwc;
+    spin_unlock_irq(&gts4l_dwc_lock);
+	return 0;""")
+edit(p, "\tint ret_pm;\n\n\tdevice_remove_file(&pdev->dev, &dev_attr_mode);", """	int ret_pm;
+    spin_lock_irq(&gts4l_dwc_lock);
+    if (gts4l_dwc == mdwc)
+        gts4l_dwc = NULL;
+    spin_unlock_irq(&gts4l_dwc_lock);
+
+	device_remove_file(&pdev->dev, &dev_attr_mode);""")
+# Remove the OnePlus-only PMIC registration, not the common power-on code.
+p = "drivers/input/misc/qpnp-power-on.c"
+edit(p, """        if (to_spmi_device(pon->dev->parent)->usid >= 0 &&
+                to_spmi_device(pon->dev->parent)->usid < PMIC_SID_NUM) {
+                //g_pon[to_spmi_device(pon->dev->parent)->usid] = pon;
+                //g_is_cold_boot[to_spmi_device(pon->dev->parent)->usid] =
+                //        cold_boot;
+                if (!to_spmi_device(pon->dev->parent)->usid)
+                        op_pm8998_regmap_register(pon);
+        }""", "        /* OnePlus-only regmap registration is not used on SM-T830. */")
+# Retain battery samples in normal diagnostics rather than importing
+# Samsung's legacy reserved-memory DCVS telemetry.
+edit("drivers/battery_v2/sec_battery.c",
+     "battery_last_dcvs(battery->capacity, battery->voltage_avg, battery->temperature, battery->current_avg);",
+     'pr_debug("battery DCVS: capacity=%d voltage=%d temperature=%d current=%d\\n", battery->capacity, battery->voltage_avg, battery->temperature, battery->current_avg);')
+# The S2MU004 driver does not use timed_output, despite its obsolete include.
+# Its registration was disabled by that nonexistent Kconfig dependency.
+p = "drivers/motor/s2mu004_haptic.c"
+edit(p, '#include "../staging/android/timed_output.h"', '#include <linux/mutex.h>')
+edit(p, "struct s2mu004_haptic_data *s2mu004_g_hap_data;", "struct s2mu004_haptic_data *s2mu004_g_hap_data;\nstatic DEFINE_MUTEX(gts4l_haptic_lock);")
+edit(p, "        s2mu004_g_hap_data = haptic;", "        /* Publish only after probe has successfully initialized the chip. */")
+edit(p, "\treturn error;\n}\n\nstatic int s2mu004_haptic_remove", """    if (!error) {
+        mutex_lock(&gts4l_haptic_lock);
+        s2mu004_g_hap_data = haptic;
+        mutex_unlock(&gts4l_haptic_lock);
+    }
+	return error;
+}
+
+static int s2mu004_haptic_remove""")
+edit(p, "\ts2mu004_haptic_i2c(haptic, false);\n\tkfree(haptic);", """    mutex_lock(&gts4l_haptic_lock);
+    if (s2mu004_g_hap_data == haptic)
+        s2mu004_g_hap_data = NULL;
+	s2mu004_haptic_i2c(haptic, false);
+    mutex_unlock(&gts4l_haptic_lock);
+	kfree(haptic);""")
+edit(p, """	u8 temp = 0;
+
+	s2mu004_read_reg(s2mu004_g_hap_data->i2c, 0x9F, &temp);
+	temp |= 0x3;
+	s2mu004_write_reg(s2mu004_g_hap_data->i2c, 0x9F, temp);
+
+	return 0;""", """    int ret = -ENODEV;
+    mutex_lock(&gts4l_haptic_lock);
+    if (s2mu004_g_hap_data)
+        ret = s2mu004_update_reg(s2mu004_g_hap_data->i2c, 0x9F, 0x3, 0x3);
+    mutex_unlock(&gts4l_haptic_lock);
+    return ret;""")
+PY
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
 config SEC_GTS4LWIFI_PROJECT
@@ -717,6 +938,24 @@ mkdir -p "$donor/arch/arm64/boot/dts/samsung"
 for rev in 02 04 06; do
     name="msm8998-sec-gts4lwifi-r$rev"
     cp "$samsung/arch/arm64/boot/dts/samsung/$name.dts" "$donor/arch/arm64/boot/dts/samsung/"
+    # Add explicit extcon provider/consumer link and board polarity GPIO.
+    python3 - "$donor/arch/arm64/boot/dts/samsung/$name.dts" <<'PY'
+from pathlib import Path
+import re, sys
+p = Path(sys.argv[1])
+s = p.read_text()
+used = [int(x, 0) for x in re.findall(r"(?<![\w,])phandle\s*=\s*<(0x[0-9a-fA-F]+|\d+)>;", s)]
+handle = max(used) + 1
+pin = re.search(r'compatible = "qcom,msm8998-pinctrl";[^{}]*?\bphandle\s*=\s*<(0x[0-9a-fA-F]+|\d+)>;', s)
+assert pin, p
+anchor = 'compatible = "samsung,usb-notifier";'
+assert s.count(anchor) == 1, p
+s = s.replace(anchor, anchor + "\n\t\t\tphandle = <0x%x>;\n\t\t\tsamsung,polarity-gpio = <%s 38 0>;" % (handle,pin.group(1)))
+anchor = 'compatible = "qcom,dwc-usb3-msm";'
+assert s.count(anchor) == 1, p
+s = s.replace(anchor, anchor + "\n\t\t\textcon = <0x%x>;" % handle)
+p.write_text(s)
+PY
     dtc -I dts -O dtb -o "$dest/$name.dtb" "$donor/arch/arm64/boot/dts/samsung/$name.dts" \
         2> "$dest/$name.dtc.log"
     fdtget -t s "$dest/$name.dtb" / model
@@ -762,12 +1001,12 @@ scripts/config --file "$out/.config" \
     --enable QRTR --enable QRTR_SMD --enable QCOM_QMI_HELPERS \
     --enable MSM_QDSP6_APRV2_RPMSG --disable MSM_QDSP6_APRV3_RPMSG \
     --enable WCD9XXX_CODEC_CORE --enable MSM_CDC_PINCTRL --enable SND_HWDEP_ROUTING \
-    --enable ANDROID_TIMED_OUTPUT --enable MOTOR_S2MU004 \
+    --enable EXTCON --enable MOTOR_S2MU004 \
     --enable IKCONFIG --enable IKCONFIG_PROC --enable ZRAM \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m5"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m6"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -819,5 +1058,5 @@ fi
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M5.
+# No AK3 installer or boot image is produced at M6.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config > SHA256SUMS)
