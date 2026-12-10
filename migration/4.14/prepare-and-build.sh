@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M14d1\nstatus=Samsung AP and WiFi thermistor IIO port and SoC thermal policy audit, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M14d2a\nstatus=TSENS native sensor binding and critical shutdown trial, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -2620,6 +2620,79 @@ for x,y in pairs:
 (dest/"m14d1-tsens-register-offsets.tsv").write_text("\n".join(rows)+"\n")
 print("M14d1 AP/WiFi raw IIO thermistor port; 10 TSENS register offsets validated")
 PY
+# M14d2a: native TSENS binding. Do not report invalid samples as valid
+# on this board. Existing hardware watchdog/reset behavior is not removed.
+python3 - "$donor" "$dest" <<'PY'
+from pathlib import Path
+import sys
+root,dest=map(Path,sys.argv[1:])
+p=root/"drivers/thermal/tsens2xxx.c"
+s=p.read_text()
+if "#include <linux/of.h>" not in s:
+    a="#include <linux/kernel.h>"
+    if a not in s:
+        a="#include <linux/module.h>"
+    if a not in s:
+        a="#include <linux/interrupt.h>"
+    assert s.count(a)==1,(p,a)
+    s=s.replace(a,a+"\n#include <linux/of.h>")
+a="\tif (last_temp == last_temp2)\n"
+assert s.count(a)==1
+s=s.replace(a,'''	/* On gts4l, three samples without a hardware validity flag
+	 * are not valid data, even when two numerical codes agree. */
+	if (of_property_read_bool(tmdev->pdev->dev.of_node,
+				 "samsung,gts4l-strict-valid"))
+		return -ENODATA;
+
+'''+a)
+a="if (IS_ERR(tm->sensor[i].tzd))"
+assert s.count(a)==2
+s=s.replace(a,"if (IS_ERR_OR_NULL(tm->sensor[i].tzd))")
+p.write_text(s)
+# A required hardware sensor that does not register must not silently
+# turn into a successful probe. Check the audited original sensor IDs.
+p=root/"drivers/thermal/msm-tsens.c"
+s=p.read_text()
+a="\tint i = 0, sensor_missing = 0;\n"
+assert s.count(a)==1
+s=s.replace(a,a+'''	bool strict = of_property_read_bool(tmdev->pdev->dev.of_node,
+					   "samsung,gts4l-strict-valid");
+	u32 required[TSENS_MAX_SENSORS];
+	unsigned int n, j, mask = 0;
+
+	if (strict) {
+		int count = of_property_count_u32_elems(tmdev->pdev->dev.of_node,
+						      "qcom,sensor-id");
+
+		if (count <= 0 || count > TSENS_MAX_SENSORS)
+			return -EINVAL;
+		n = count;
+		if (of_property_read_u32_array(tmdev->pdev->dev.of_node,
+					       "qcom,sensor-id", required, n))
+			return -EINVAL;
+		for (j = 0; j < n; j++) {
+			if (required[j] >= TSENS_MAX_SENSORS ||
+			    (mask & BIT(required[j])))
+				return -EINVAL;
+			mask |= BIT(required[j]);
+			if (!tmdev->ops->sensor_en(tmdev, required[j]))
+				return -ENODEV;
+		}
+	}
+''')
+a="\t\tif (tmdev->ops->sensor_en(tmdev, i)) {"
+assert s.count(a)==1
+s=s.replace(a,'''		if (strict && !(mask & BIT(i)))
+			continue;
+'''+a)
+a="\t\t\tif (IS_ERR(tmdev->sensor[i].tzd)) {\n"
+assert s.count(a)==1
+s=s.replace(a,a+'''				if (strict)
+					return PTR_ERR(tmdev->sensor[i].tzd);
+''')
+p.write_text(s)
+print("M14d2a strict TSENS validity and required-sensor registration checks; null IRQ zone guard")
+PY
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
 config SEC_GTS4LWIFI_PROJECT
@@ -2755,7 +2828,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14d1"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14d2a"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -3641,6 +3714,69 @@ for dtb in sorted(dest.glob("*.dtb")):
         subprocess.run(["dtc","-I","dts","-O","dtb","-o",str(dtb),str(target)],stderr=err,check=True)
     assert parse(dtb)==final14d1,(dtb,"M14d1 DT roundtrip changed properties")
     print("M14d1",dtb.name,"AP/WiFi thermistors mapped; 46 calibration points; 20 TSENS IDs audited; SoC policy unchanged")
+    # Native TSENS split and one OF thermal zone per original client.
+    # Critical shutdown is a trial software equivalent of the numerical
+    # threshold only, not the legacy hardware reset or CPU hotplug policy.
+    assert "/thermal-zones" not in final14d1
+    handles={cells(v[k])[0] for v in final14d1.values() for k in ("phandle","linux,phandle") if k in v}
+    next_handle=max(handles)+1
+    new("/thermal-zones")
+    changes={}
+    zones={}
+    for p,v in tsens:
+        base,size=cells(v["reg"])
+        assert size==0x2000
+        put(p,"reg",base,0x1000,base+0x1000,0x1000)
+        put(p,"reg-names","tsens_srot_physical","tsens_tm_physical",typ="s")
+        put(p,"#thermal-sensor-cells",1)
+        put(p,"samsung,gts4l-strict-valid")
+        if "phandle" in v:
+            h=cells(v["phandle"])[0]
+        elif "linux,phandle" in v:
+            h=cells(v["linux,phandle"])[0]
+            put(p,"phandle",h)
+        else:
+            h=next_handle;next_handle+=1
+            put(p,"phandle",h)
+        changes[p]=h
+        for cid,hid in zip(cells(v["qcom,client-id"]),cells(v["qcom,sensor-id"])):
+            zone="/thermal-zones/tsens_tz_sensor"+str(cid)
+            assert zone not in zones
+            new(zone)
+            put(zone,"thermal-sensors",h,hid)
+            put(zone,"polling-delay",100)
+            put(zone,"polling-delay-passive",100)
+            new(zone+"/trips")
+            trip=zone+"/trips/critical"
+            new(trip)
+            put(trip,"temperature",115000)
+            put(trip,"hysteresis",10000)
+            put(trip,"type","critical",typ="s")
+            zones[zone]=(cid,hid,h)
+    final14d2a=parse(dtb)
+    assert len(zones)==20
+    assert all(final14d2a[p]==v for p,v in final14d1.items() if p not in changes)
+    for p,h in changes.items():
+        v=final14d1[p];w=final14d2a[p]
+        base,size=cells(v["reg"])
+        assert cells(w["reg"])==[base,0x1000,base+0x1000,0x1000]
+        assert w["reg-names"]==b"tsens_srot_physical\0tsens_tm_physical\0"
+        assert cells(w["#thermal-sensor-cells"])==[1] and w["samsung,gts4l-strict-valid"]==b""
+        assert {k:x for k,x in w.items() if k not in ("reg","reg-names","phandle","#thermal-sensor-cells","samsung,gts4l-strict-valid")}=={k:x for k,x in v.items() if k not in ("reg","reg-names","phandle")}
+    for zone,(cid,hid,h) in zones.items():
+        v=final14d2a[zone];t=final14d2a[zone+"/trips/critical"]
+        assert cells(v["thermal-sensors"])==[h,hid]
+        assert cells(v["polling-delay"])==[100]
+        assert cells(t["temperature"])==[115000] and t["type"]==b"critical\0"
+    with (dest/(dtb.stem+".m14d2a-tsens-zones.tsv")).open("w") as f:
+        w=csv.writer(f,delimiter="\t",lineterminator="\n")
+        w.writerow(["zone","original_client","hardware_id","provider","critical_millicelsius"])
+        w.writerows((z,cid,hid,hex(h),115000) for z,(cid,hid,h) in zones.items())
+    with (dest/(dtb.stem+".m14d2a.dtc.log")).open("w") as err:
+        subprocess.run(["dtc","-I","dtb","-O","dts","-o",str(target),str(dtb)],stderr=err,check=True)
+        subprocess.run(["dtc","-I","dts","-O","dtb","-o",str(dtb),str(target)],stderr=err,check=True)
+    assert parse(dtb)==final14d2a,(dtb,"M14d2a DT roundtrip changed properties")
+    print("M14d2a",dtb.name,"20 named TSENS zones; native split resources; 115C critical shutdown trial")
     print("M11",dtb.name,"redirects",len(m11changes),"unmapped activated-provider references",len(m11unmapped),"active",sum(x[3].startswith("ACTIVE") for x in m11unmapped))
 
     report.extend((dtb.name,*x) for x in changes)
@@ -3690,6 +3826,9 @@ NOT FLASHABLE. M14c corrects positive IIO_VAL_INT success handling, rejects unsu
 EOF
 cat > "$dest/M14D1-BOOT-GATE.txt" <<'EOF'
 NOT FLASHABLE. M14d1 ports Samsung AP/WiFi thermistor raw ADC measurements, preserves sec class names and deci-C temperature ABI, rejects invalid/out-of-table measurements, preserves original seven-sample trimmed average, and audits 20 legacy TSENS sensor IDs and ten register offsets. Native TSENS compiled but resource binding and thermal zone/cooling/reset policy migration remain incomplete; ADC-TM, PMIC alarms, ICNSS clients and charging interlock hardware behavior remain blockers. No change to original thermal limits. Do not boot this trial.
+EOF
+cat > "$dest/M14D2A-BOOT-GATE.txt" <<'EOF'
+NOT FLASHABLE. Native TSENS resource split and 20 original client names mapped to exact hardware sensor IDs. Strict validity rejects three invalid samples, guards null IRQ zone pointers and requires all original IDs to be enabled and registered. Trial OF zones use 100ms polling and 115C critical shutdown; this preserves the numeric reset threshold but is not equivalent to Samsung's legacy hardware thermal reset, CPU hotplug or voltage restriction policy. Existing TSENS watchdog and first-round BUG behavior retained pending dedicated analysis. No 70C core-limit or 105C hotplug policy activated. ADC-TM, PMIC alarms, other thermal clients, charging and physical runtime validation remain blockers. Do not boot.
 EOF
 # Refresh source manifest to include the actual activated DTS files.
 git add -A
@@ -3804,5 +3943,5 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M14d1.
+# No AK3 installer or boot image is produced at M14d2a.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
