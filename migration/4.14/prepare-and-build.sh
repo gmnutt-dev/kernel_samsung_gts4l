@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M14d2a\nstatus=TSENS native sensor binding and critical shutdown trial, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M14d2b1\nstatus=Samsung CPU thermal hotplug policy trial, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -2693,6 +2693,258 @@ s=s.replace(a,a+'''				if (strict)
 p.write_text(s)
 print("M14d2a strict TSENS validity and required-sensor registration checks; null IRQ zone guard")
 PY
+# M14d2b1: native CPU device hotplug with the original Samsung sensor
+# associations and thresholds. Separate aggregate and per-core reasons;
+# only restore CPUs this driver actually offlined, never touch CPU0.
+python3 - "$donor" "$samsung" "$dest" <<'PY'
+from pathlib import Path
+import sys
+root,old,dest=map(Path,sys.argv[1:])
+legacy=(old/"drivers/thermal/msm_thermal.c").read_text()
+for key in ("qcom,limits-info","qcom,temperature-sensor","qcom,hotplug-mitigation-enable","qcom,core-limit-temp","qcom,core-temp-hysteresis","qcom,hotplug-temp","qcom,hotplug-temp-hysteresis","device_offline(cpu_dev)","device_online(cpu_dev)"):
+    assert key in legacy,key
+thermal=root/"drivers/thermal"
+(thermal/"gts4l-core-thermal.c").write_text(r'''// SPDX-License-Identifier: GPL-2.0
+/*
+ * Samsung gts4l trial CPU thermal mitigation using native 4.14 APIs.
+ * Original sensor selection and hotplug thresholds from msm_thermal.
+ * Not a port of the voltage-vote or secure-reset mechanisms.
+ */
+#include <linux/bitops.h>
+#include <linux/cpu.h>
+#include <linux/device.h>
+#include <linux/err.h>
+#include <linux/jiffies.h>
+#include <linux/module.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/slab.h>
+#include <linux/thermal.h>
+#include <linux/workqueue.h>
+
+#define GTS4L_CPUS 8
+
+struct gts4l_core_thermal {
+	struct device *dev;
+	struct delayed_work work;
+	unsigned long allowed, aggregate, emergency, owned;
+	unsigned int poll_ms;
+	int core_high, core_low, cpu_high, cpu_low;
+	char primary[THERMAL_NAME_LENGTH];
+	char sensor[GTS4L_CPUS][THERMAL_NAME_LENGTH];
+};
+
+static int gts4l_read_temp(const char *name, int *temp)
+{
+	struct thermal_zone_device *zone;
+
+	/* TSENS is built in and its driver suppresses runtime unbinding. */
+	zone = thermal_zone_get_zone_by_name(name);
+	if (IS_ERR(zone))
+		return PTR_ERR(zone);
+	return thermal_zone_get_temp(zone, temp);
+}
+
+/* Called with device hotplug lock held. Only successful transitions
+ * acquire ownership. Do not bring a previously offline CPU online. */
+static void gts4l_apply(struct gts4l_core_thermal *t, bool complete)
+{
+	unsigned long want = (t->aggregate | t->emergency) & t->allowed;
+	int cpu, rc;
+	struct device *dev;
+
+	for (cpu = GTS4L_CPUS - 1; cpu > 0; cpu--) {
+		if (!(want & BIT(cpu)) || !cpu_online(cpu))
+			continue;
+		dev = get_cpu_device(cpu);
+		if (!dev || !cpu_is_hotpluggable(cpu))
+			continue;
+		rc = device_offline(dev);
+		if (!rc && !cpu_online(cpu))
+			t->owned |= BIT(cpu);
+		else if (rc < 0)
+			dev_warn_ratelimited(t->dev, "CPU%d thermal offline: %d\n", cpu, rc);
+	}
+	/* Missing or invalid temperature never authorizes recovery. */
+	if (!complete)
+		return;
+	for (cpu = 1; cpu < GTS4L_CPUS; cpu++) {
+		if (!(t->owned & BIT(cpu)) || (want & BIT(cpu)))
+			continue;
+		if (cpu_online(cpu)) {
+			t->owned &= ~BIT(cpu);
+			continue;
+		}
+		dev = get_cpu_device(cpu);
+		if (!dev || !cpu_is_hotpluggable(cpu))
+			continue;
+		rc = device_online(dev);
+		if (rc >= 0 && cpu_online(cpu))
+			t->owned &= ~BIT(cpu);
+		else if (rc < 0)
+			dev_warn_ratelimited(t->dev, "CPU%d thermal online: %d\n", cpu, rc);
+		/* At most one recovery attempt per interval. */
+		break;
+	}
+}
+
+static void gts4l_core_work(struct work_struct *work)
+{
+	struct gts4l_core_thermal *t = container_of(to_delayed_work(work),
+					struct gts4l_core_thermal, work);
+	int cpu, temp, primary = 0;
+	bool primary_ok, complete = true;
+
+	primary_ok = !gts4l_read_temp(t->primary, &primary);
+	if (!primary_ok)
+		complete = false;
+	for (cpu = 1; cpu < GTS4L_CPUS; cpu++) {
+		if (!(t->allowed & BIT(cpu)))
+			continue;
+		if (gts4l_read_temp(t->sensor[cpu], &temp)) {
+			complete = false;
+			continue;
+		}
+		if (temp >= t->cpu_high)
+			t->emergency |= BIT(cpu);
+		else if (temp <= t->cpu_low)
+			t->emergency &= ~BIT(cpu);
+	}
+
+	lock_device_hotplug();
+	if (primary_ok && primary >= t->core_high) {
+		/* Original progressive high-to-low core mitigation, one
+		 * additional core per interval. Skip already offline CPUs. */
+		for (cpu = GTS4L_CPUS - 1; cpu > 0; cpu--) {
+			if (!(t->allowed & BIT(cpu)) ||
+			    ((t->aggregate | t->emergency) & BIT(cpu)) ||
+			    !cpu_online(cpu) || !cpu_is_hotpluggable(cpu))
+				continue;
+			t->aggregate |= BIT(cpu);
+			break;
+		}
+	} else if (complete && primary <= t->core_low) {
+		for (cpu = 1; cpu < GTS4L_CPUS; cpu++)
+			if (t->aggregate & BIT(cpu)) {
+				t->aggregate &= ~BIT(cpu);
+				break;
+			}
+	}
+	gts4l_apply(t, complete);
+	unlock_device_hotplug();
+	if (!complete)
+		dev_warn_ratelimited(t->dev, "thermal sample incomplete; CPU recovery blocked\n");
+	queue_delayed_work(system_freezable_wq, &t->work,
+			   msecs_to_jiffies(t->poll_ms));
+}
+
+static int gts4l_core_probe(struct platform_device *pdev)
+{
+	struct device_node *np = pdev->dev.of_node;
+	struct gts4l_core_thermal *t;
+	u32 id, high, hyst;
+	int cpu;
+
+	if (!of_property_read_bool(np, "samsung,gts4l-native-core-thermal"))
+		return -ENODEV;
+	if (num_possible_cpus() != GTS4L_CPUS)
+		return -EINVAL;
+	t = devm_kzalloc(&pdev->dev, sizeof(*t), GFP_KERNEL);
+	if (!t)
+		return -ENOMEM;
+	t->dev = &pdev->dev;
+	if (of_property_read_u32(np, "qcom,poll-ms", &t->poll_ms) ||
+	    t->poll_ms != 100 ||
+	    of_property_read_u32(np, "qcom,sensor-id", &id) || id != 1)
+		return -EINVAL;
+	snprintf(t->primary, sizeof(t->primary), "tsens_tz_sensor%u", id);
+	if (of_property_read_u32(np, "qcom,core-limit-temp", &high) ||
+	    of_property_read_u32(np, "qcom,core-temp-hysteresis", &hyst) ||
+	    high != 70 || hyst != 10)
+		return -EINVAL;
+	t->core_high = high * 1000;
+	t->core_low = (high - hyst) * 1000;
+	if (of_property_read_u32(np, "qcom,hotplug-temp", &high) ||
+	    of_property_read_u32(np, "qcom,hotplug-temp-hysteresis", &hyst) ||
+	    high != 105 || hyst != 20 ||
+	    !of_property_read_bool(np, "qcom,online-hotplug-core"))
+		return -EINVAL;
+	t->cpu_high = high * 1000;
+	t->cpu_low = (high - hyst) * 1000;
+	for_each_possible_cpu(cpu) {
+		struct device_node *cn, *limits, *sensor;
+		const char *name;
+		int rc;
+
+		if (cpu >= GTS4L_CPUS)
+			return -EINVAL;
+		cn = of_get_cpu_node(cpu, NULL);
+		if (!cn)
+			return -EINVAL;
+		limits = of_parse_phandle(cn, "qcom,limits-info", 0);
+		of_node_put(cn);
+		if (!limits)
+			return -EINVAL;
+		if (!of_property_read_bool(limits, "qcom,hotplug-mitigation-enable") ||
+		    of_property_read_bool(limits, "qcom,boot-frequency-mitigate") ||
+		    of_property_read_bool(limits, "qcom,emergency-frequency-mitigate")) {
+			of_node_put(limits);
+			return -EINVAL;
+		}
+		sensor = of_parse_phandle(limits, "qcom,temperature-sensor", 0);
+		of_node_put(limits);
+		if (!sensor)
+			return -EINVAL;
+		rc = of_property_read_string(sensor, "qcom,sensor-name", &name);
+		if (!rc && strlcpy(t->sensor[cpu], name, sizeof(t->sensor[cpu])) >= sizeof(t->sensor[cpu]))
+			rc = -EINVAL;
+		of_node_put(sensor);
+		if (rc)
+			return rc;
+		/* Deliberately preserve the boot CPU. Critical shutdown remains
+		 * active on its TSENS zone. */
+		if (cpu)
+			t->allowed |= BIT(cpu);
+	}
+	if (t->allowed != 0xfe)
+		return -EINVAL;
+	platform_set_drvdata(pdev, t);
+	INIT_DELAYED_WORK(&t->work, gts4l_core_work);
+	queue_delayed_work(system_freezable_wq, &t->work,
+			   msecs_to_jiffies(t->poll_ms));
+	return 0;
+}
+
+static int gts4l_core_remove(struct platform_device *pdev)
+{
+	struct gts4l_core_thermal *t = platform_get_drvdata(pdev);
+
+	cancel_delayed_work_sync(&t->work);
+	/* Do not re-online cores with unknown temperature on removal. */
+	return 0;
+}
+
+static const struct of_device_id gts4l_core_match[] = {
+	{ .compatible = "qcom,msm-thermal" },
+	{ }
+};
+static struct platform_driver gts4l_core_driver = {
+	.probe = gts4l_core_probe,
+	.remove = gts4l_core_remove,
+	.driver = {
+		.name = "gts4l-core-thermal",
+		.of_match_table = gts4l_core_match,
+		.suppress_bind_attrs = true,
+	},
+};
+module_platform_driver(gts4l_core_driver);
+MODULE_LICENSE("GPL v2");
+''')
+p=thermal/"Makefile"
+assert "gts4l-core-thermal.o" not in p.read_text()
+p.write_text(p.read_text()+"\nobj-$(CONFIG_SEC_GTS4LWIFI_PROJECT) += gts4l-core-thermal.o\n")
+print("M14d2b1 Samsung CPU hotplug thresholds and native device hotplug policy generated")
+PY
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
 config SEC_GTS4LWIFI_PROJECT
@@ -2823,12 +3075,12 @@ scripts/config --file "$out/.config" \
     --enable USB_DWC3_DUAL_ROLE --enable USB_DWC3_MSM \
     --disable USB_DWC3_QCOM --disable USB_DWC3_OF_SIMPLE \
     --enable HWMON --enable IIO --enable REGMAP_SPMI \
-    --enable THERMAL --enable THERMAL_OF --enable THERMAL_TSENS \
+    --enable THERMAL --enable THERMAL_OF --enable THERMAL_TSENS --enable HOTPLUG_CPU \
     --enable IKCONFIG --enable IKCONFIG_PROC --enable ZRAM \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14d2a"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14d2b1"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -3777,6 +4029,46 @@ for dtb in sorted(dest.glob("*.dtb")):
         subprocess.run(["dtc","-I","dts","-O","dtb","-o",str(dtb),str(target)],stderr=err,check=True)
     assert parse(dtb)==final14d2a,(dtb,"M14d2a DT roundtrip changed properties")
     print("M14d2a",dtb.name,"20 named TSENS zones; native split resources; 115C critical shutdown trial")
+    # Follow original CPU -> limits-info -> temperature-sensor phandles,
+    # never infer sensor IDs from sequential CPU numbers.
+    hmap={cells(v["phandle"])[0]:p for p,v in final14d2a.items() if "phandle" in v}
+    cpu_rows=[]
+    for p,v in final14d2a.items():
+        if v.get("device_type")!=b"cpu\0":
+            continue
+        reg=cells(v["reg"])
+        assert len(reg)==2 and reg[0]==0
+        mpidr=reg[1]
+        assert mpidr in (0,1,2,3,0x100,0x101,0x102,0x103)
+        idx=(mpidr>>8)*4+(mpidr&0xff)
+        lim=hmap[cells(v["qcom,limits-info"])[0]]
+        lp=final14d2a[lim]
+        assert lp["qcom,hotplug-mitigation-enable"]==b""
+        assert "qcom,boot-frequency-mitigate" not in lp and "qcom,emergency-frequency-mitigate" not in lp
+        sp=hmap[cells(lp["qcom,temperature-sensor"])[0]]
+        name=final14d2a[sp]["qcom,sensor-name"].rstrip(b"\0").decode()
+        assert "/thermal-zones/"+name in zones
+        cid,hid,h=zones["/thermal-zones/"+name]
+        cpu_rows.append((idx,hex(mpidr),name,cid,hid,"boot CPU retained" if idx==0 else "hotplug eligible"))
+    cpu_rows.sort()
+    assert [row[0] for row in cpu_rows]==list(range(8))
+    assert [row[3] for row in cpu_rows]==[1,2,3,4,7,8,9,10]
+    thermal_path,thermal_props=policy[0]
+    for k,val in [("qcom,core-temp-hysteresis",10),("qcom,hotplug-temp-hysteresis",20),("qcom,sensor-id",1)]:
+        assert cells(thermal_props[k])==[val]
+    assert thermal_props["qcom,online-hotplug-core"]==b""
+    put(thermal_path,"samsung,gts4l-native-core-thermal")
+    final14d2b1=parse(dtb)
+    assert all(final14d2b1[p]==v for p,v in final14d2a.items() if p!=thermal_path)
+    assert {k:v for k,v in final14d2b1[thermal_path].items() if k!="samsung,gts4l-native-core-thermal"}==final14d2a[thermal_path]
+    with (dest/(dtb.stem+".m14d2b1-cpu-thermal.tsv")).open("w") as f:
+        w=csv.writer(f,delimiter="\t",lineterminator="\n")
+        w.writerow(["cpu","mpidr","sensor_name","legacy_client","hardware_id","trial_status"]);w.writerows(cpu_rows)
+    with (dest/(dtb.stem+".m14d2b1.dtc.log")).open("w") as err:
+        subprocess.run(["dtc","-I","dtb","-O","dts","-o",str(target),str(dtb)],stderr=err,check=True)
+        subprocess.run(["dtc","-I","dts","-O","dtb","-o",str(dtb),str(target)],stderr=err,check=True)
+    assert parse(dtb)==final14d2b1,(dtb,"M14d2b1 DT roundtrip changed properties")
+    print("M14d2b1",dtb.name,"8 original CPU sensor associations; 7 eligible hotplug CPUs; 70/60C and 105/85C trial thresholds")
     print("M11",dtb.name,"redirects",len(m11changes),"unmapped activated-provider references",len(m11unmapped),"active",sum(x[3].startswith("ACTIVE") for x in m11unmapped))
 
     report.extend((dtb.name,*x) for x in changes)
@@ -3830,6 +4122,9 @@ EOF
 cat > "$dest/M14D2A-BOOT-GATE.txt" <<'EOF'
 NOT FLASHABLE. Native TSENS resource split and 20 original client names mapped to exact hardware sensor IDs. Strict validity rejects three invalid samples, guards null IRQ zone pointers and requires all original IDs to be enabled and registered. Trial OF zones use 100ms polling and 115C critical shutdown; this preserves the numeric reset threshold but is not equivalent to Samsung's legacy hardware thermal reset, CPU hotplug or voltage restriction policy. Existing TSENS watchdog and first-round BUG behavior retained pending dedicated analysis. No 70C core-limit or 105C hotplug policy activated. ADC-TM, PMIC alarms, other thermal clients, charging and physical runtime validation remain blockers. Do not boot.
 EOF
+cat > "$dest/M14D2B1-BOOT-GATE.txt" <<'EOF'
+NOT FLASHABLE. M14d2b1 audits original CPU->limits-info->sensor links and introduces native device-hotplug trial at original 70/60C aggregate and 105/85C per-core hysteresis, 100ms freezable polling, independent reasons, boot CPU excluded, only own successful offline transitions eligible for recovery, incomplete readings block recovery. Continuous aggregate policy is a conservative trial departure from original boot-polling-to-userspace transition; no thermal hotplug veto against external re-online, and arbitration with core_ctl/userspace, zone lifetimes, startup, suspend and thermal hardware behavior still need testing. Frequency flags are absent in original CPU limit nodes; no new frequency or voltage votes. Original secure bite, cold voltage restrictions, hardware limits, PMIC alarms and ADC-TM remain unported. Do not boot.
+EOF
 # Refresh source manifest to include the actual activated DTS files.
 git add -A
 git diff --cached --stat > "$dest/source-diff-stat.txt"
@@ -3879,6 +4174,10 @@ printf 'M13c.2 section mismatch gate PASSED\n'
 # Validate the independently rebuilt binary and its embedded config.
 "${CROSS_COMPILE}readelf" -h "$out/vmlinux" > "$dest/m7-elf-header.txt"
 "${CROSS_COMPILE}nm" --defined-only "$out/vmlinux" > "$dest/m7-linked-symbols.txt"
+grep -Fxq 'CONFIG_HOTPLUG_CPU=y' "$out/.config"
+test -s "$out/drivers/thermal/gts4l-core-thermal.o"
+grep -Eq '[[:space:]]gts4l_core_work$' "$dest/m7-linked-symbols.txt"
+printf 'M14d2b1 native core thermal policy linked\n'
 test -s "$out/drivers/hwmon/sec_thermistor.o"
 grep -Eq '[[:space:]]sec_therm_get_ap_temperature$' "$dest/m7-linked-symbols.txt"
 test -s "$out/drivers/thermal/msm-tsens.o"
@@ -3943,5 +4242,5 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M14d2a.
+# No AK3 installer or boot image is produced at M14d2b1.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
