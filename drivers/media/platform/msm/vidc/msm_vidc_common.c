@@ -4200,7 +4200,10 @@ int msm_comm_release_output_buffers(struct msm_vidc_inst *inst)
 		handle = buf->handle;
 		if (!handle) {
 			dprintk(VIDC_ERR, "%s - invalid handle\n", __func__);
-			goto exit;
+			/* No backing handle to release; do not abandon later records. */
+			list_del(&buf->list);
+			kfree(buf);
+			continue;
 		}
 
 		buffer_info.buffer_size = handle->size;
@@ -4227,7 +4230,6 @@ int msm_comm_release_output_buffers(struct msm_vidc_inst *inst)
 		kfree(buf);
 	}
 
-exit:
 	mutex_unlock(&inst->outputbufs.lock);
 	return rc;
 }
@@ -4318,8 +4320,9 @@ int msm_comm_release_scratch_buffers(struct msm_vidc_inst *inst,
 	list_for_each_entry_safe(buf, dummy, &inst->scratchbufs.list, list) {
 		if (!buf->handle) {
 			dprintk(VIDC_ERR, "%s - buf->handle NULL\n", __func__);
-			rc = -EINVAL;
-			goto exit;
+			list_del(&buf->list);
+			kfree(buf);
+			continue;
 		}
 
 		handle = buf->handle;
@@ -4358,7 +4361,6 @@ int msm_comm_release_scratch_buffers(struct msm_vidc_inst *inst,
 		kfree(buf);
 	}
 
-exit:
 	mutex_unlock(&inst->scratchbufs.lock);
 	return rc;
 }
@@ -4393,6 +4395,12 @@ int msm_comm_release_persist_buffers(struct msm_vidc_inst *inst)
 	list_for_each_safe(ptr, next, &inst->persistbufs.list) {
 		buf = list_entry(ptr, struct internal_buf, list);
 		handle = buf->handle;
+		if (!handle) {
+			dprintk(VIDC_ERR, "%s - invalid persist handle\n", __func__);
+			list_del(&buf->list);
+			kfree(buf);
+			continue;
+		}
 		buffer_info.buffer_size = handle->size;
 		buffer_info.buffer_type = buf->buffer_type;
 		buffer_info.num_buffers = 1;
