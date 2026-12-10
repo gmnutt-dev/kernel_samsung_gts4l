@@ -14,6 +14,8 @@
 #define pr_fmt(fmt)	"%s: " fmt, __func__
 
 #include <linux/clk.h>
+#include <linux/moduleparam.h>
+#include <linux/ktime.h>
 #include <linux/debugfs.h>
 #include <linux/kernel.h>
 #include <linux/iommu.h>
@@ -41,6 +43,31 @@
 #define SZ_4G		0xF0000000
 
 static DEFINE_MUTEX(mdp_iommu_lock);
+
+static unsigned int stage8h_map_retry_limit = 62;
+module_param_named(stage8h_map_retry_limit, stage8h_map_retry_limit, uint, 0644);
+static atomic64_t stage8h_map_initial_failures = ATOMIC64_INIT(0);
+static atomic64_t stage8h_map_retries = ATOMIC64_INIT(0);
+static atomic64_t stage8h_map_retry_successes = ATOMIC64_INIT(0);
+static atomic64_t stage8h_map_failures = ATOMIC64_INIT(0);
+static atomic64_t stage8h_map_retry_us = ATOMIC64_INIT(0);
+static atomic64_t stage8h_map_busy = ATOMIC64_INIT(0);
+
+static int stage8h_smmu_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE,
+		"map_initial_failures=%lld map_retries=%lld map_retry_successes=%lld map_failures=%lld map_retry_us=%lld map_busy=%lld\n",
+		(long long)atomic64_read(&stage8h_map_initial_failures),
+		(long long)atomic64_read(&stage8h_map_retries),
+		(long long)atomic64_read(&stage8h_map_retry_successes),
+		(long long)atomic64_read(&stage8h_map_failures),
+		(long long)atomic64_read(&stage8h_map_retry_us),
+		(long long)atomic64_read(&stage8h_map_busy));
+}
+static const struct kernel_param_ops stage8h_smmu_ops = {
+	.get = stage8h_smmu_get,
+};
+module_param_cb(stage8h_smmu_stats, &stage8h_smmu_ops, NULL, 0444);
 
 static struct mdss_smmu_private smmu_private;
 
@@ -523,7 +550,8 @@ static int mdss_smmu_map_dma_buf_v2(struct dma_buf *dma_buf,
 	struct mdss_smmu_client *mdss_smmu = mdss_smmu_get_cb(domain);
 
 #if defined(CONFIG_FB_MSM_MDSS_SAMSUNG)
-	int retry_cnt;
+	unsigned int retry_cnt, retry_limit;
+	ktime_t retry_start;
 #endif
 
 	if (!mdss_smmu) {
@@ -535,26 +563,40 @@ static int mdss_smmu_map_dma_buf_v2(struct dma_buf *dma_buf,
 				 dir, dma_buf);
 
 #if defined(CONFIG_FB_MSM_MDSS_SAMSUNG)
-	if (!in_interrupt()) {
-		if (rc != table->nents) {
-			for (retry_cnt = 0; retry_cnt < 62 ; retry_cnt++) {
-				/* To wait free page by memory reclaim*/
+	if (rc != table->nents) {
+		atomic64_inc(&stage8h_map_initial_failures);
+		if (rc == -EBUSY)
+			atomic64_inc(&stage8h_map_busy);
+		/* The vendor path may sleep for nearly one second. Retain
+		 * its default for A/B tests; do not retry hard argument errors.
+		 */
+		if (!in_interrupt() && (rc == 0 || rc == -ENOMEM || rc == -EBUSY)) {
+			retry_limit = min_t(unsigned int, READ_ONCE(stage8h_map_retry_limit), 62);
+			retry_start = ktime_get();
+			for (retry_cnt = 0; retry_cnt < retry_limit; retry_cnt++) {
 				msleep(16);
-
-				pr_err("dma map sg failed : retry (%d)\n", retry_cnt);
-				rc = msm_dma_map_sg_lazy(mdss_smmu->base.dev, table->sgl, table->nents, dir, dma_buf);
-				if (rc == table->nents)
+				atomic64_inc(&stage8h_map_retries);
+				rc = msm_dma_map_sg_lazy(mdss_smmu->base.dev, table->sgl,
+					table->nents, dir, dma_buf);
+				if (rc == table->nents) {
+					atomic64_inc(&stage8h_map_retry_successes);
+					break;
+				}
+				if (rc != 0 && rc != -ENOMEM && rc != -EBUSY)
 					break;
 			}
+			atomic64_add(ktime_to_us(ktime_sub(ktime_get(), retry_start)),
+				&stage8h_map_retry_us);
 		}
 	}
 #endif
 
+	ATRACE_END("map_buffer");
 	if (rc != table->nents) {
-		pr_err("dma map sg failed\n");
+		atomic64_inc(&stage8h_map_failures);
+		pr_err_ratelimited("dma map sg failed: %d\n", rc);
 		return -ENOMEM;
 	}
-	ATRACE_END("map_buffer");
 	*iova = table->sgl->dma_address;
 	*size = table->sgl->dma_length;
 
