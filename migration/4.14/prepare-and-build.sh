@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M14d2c2b\nstatus=Native LMH firmware and IRQ mitigation trial, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M14d2c3\nstatus=Native LMH reliability and current limiting trial, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -3834,6 +3834,104 @@ s=s.replace(" * Samsung MSM8998 LMH observation trial. No firmware programming,\
 p.write_text(s)
 print("M14d2c2b original LMH threshold programming, IRQ polling and WALT reporting trial generated")
 PY
+# M14d2c3: preserve Samsung's independent reliability/current enable
+# requests, with separately observable errors and initialization gating.
+python3 - "$donor" "$samsung" "$dest" <<'PY'
+from pathlib import Path
+import sys,re
+root,old,dest=map(Path,sys.argv[1:])
+legacy=(old/"drivers/thermal/msm_thermal.c").read_text()
+for k,v in {"MSM_LIMITS_SUB_FN_REL":0x52454c00,"MSM_LIMITS_SUB_FN_CRNT":0x43524e54}.items():
+    m=re.search(r"^#define\s+"+k+r"\s+(\w+)",legacy,re.M)
+    assert m and int(m[1],0)==v,(k,v)
+for cluster in (0,1):
+    for alg in ("REL","CRNT"):
+        assert re.search(r"msm_lmh_dcvs_write\(MSM_LIMITS_CLUSTER_"+str(cluster)+r",\s*MSM_LIMITS_SUB_FN_"+alg+r",\s*MSM_LIMITS_ALGO_MODE_ENABLE, 1, 0, 0\)",legacy)
+assert 'devm_clk_get(&pdev->dev, clk_name)' in legacy
+thermal=root/"drivers/thermal"
+p=thermal/"gts4l-lmh-protocol.h"
+s=p.read_text()
+a="#define GTS4L_LMH_THERMAL 0x54484d4cU"
+assert s.count(a)==1
+p.write_text(s.replace(a,a+"\n#define GTS4L_LMH_REL     0x52454c00U\n#define GTS4L_LMH_CRNT    0x43524e54U"))
+p=thermal/"gts4l-lmh-observer.c"
+s=p.read_text()
+def edit(a,b):
+    global s
+    assert s.count(a)==1,(a,s.count(a))
+    s=s.replace(a,b)
+edit("\tint programming_status;\n};",r'''	int programming_status;
+	int reliability_status;
+	int current_status;
+	bool initialized;
+};''')
+edit("static int gts4l_lmh_write(struct gts4l_lmh *lmh, u32 setting, u32 value)","static int gts4l_lmh_write(struct gts4l_lmh *lmh, u32 algorithm,\n\t\t\t   u32 setting, u32 value)")
+edit("words = gts4l_lmh_payload(payload, GTS4L_LMH_THERMAL,","words = gts4l_lmh_payload(payload, algorithm,")
+for setting,value in [("ENABLE",1),("HIGH",85000),("LOW",84500),("ARM",65000)]:
+    edit(f"gts4l_lmh_write(lmh, GTS4L_LMH_{setting}, {value})",f"gts4l_lmh_write(lmh, GTS4L_LMH_THERMAL, GTS4L_LMH_{setting}, {value})")
+edit("\tif (READ_ONCE(lmh->stopping))\n\t\treturn;\n\trc = gts4l_lmh_read_cap", "\tif (READ_ONCE(lmh->stopping) || !smp_load_acquire(&lmh->initialized))\n\t\treturn;\n\trc = gts4l_lmh_read_cap")
+edit("\t\tqueue_delayed_work(system_wq, &lmh->work, 0);\n\t}\n\treturn IRQ_HANDLED;", "\t\t/* The probe queues the initial poll after all SCM calls. */\n\t\tif (smp_load_acquire(&lmh->initialized))\n\t\t\tqueue_delayed_work(system_wq, &lmh->work, 0);\n\t}\n\treturn IRQ_HANDLED;")
+a="static ssize_t scheduler_limit_khz_show("
+edit(a,r'''static ssize_t reliability_status_show(struct device *dev,
+	struct device_attribute *attr, char *buf)
+{
+	struct gts4l_lmh *lmh = dev_get_drvdata(dev);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", READ_ONCE(lmh->reliability_status));
+}
+static DEVICE_ATTR_RO(reliability_status);
+
+static ssize_t current_status_show(struct device *dev,
+	struct device_attribute *attr, char *buf)
+{
+	struct gts4l_lmh *lmh = dev_get_drvdata(dev);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", READ_ONCE(lmh->current_status));
+}
+static DEVICE_ATTR_RO(current_status);
+
+'''+a)
+edit("\t&dev_attr_scheduler_limit_khz.attr,","\t&dev_attr_scheduler_limit_khz.attr,\n\t&dev_attr_reliability_status.attr,\n\t&dev_attr_current_status.attr,")
+edit("\tlmh->programming_status = -EOPNOTSUPP;","\tlmh->programming_status = -EOPNOTSUPP;\n\tlmh->reliability_status = -EOPNOTSUPP;\n\tlmh->current_status = -EOPNOTSUPP;")
+a="\tqueue_delayed_work(system_wq, &lmh->work, 0);\n\treturn 0;\n}"
+edit(a,r'''	/* Parent OSM probe already populated OPPs and child devices.
+	 * As in the original, attempt each algorithm independently;
+	 * never disable an existing algorithm on an error. */
+	if (of_property_read_bool(np, "samsung,gts4l-lmh-rel-crnt-trial")) {
+		rc = gts4l_lmh_write(lmh, GTS4L_LMH_REL, GTS4L_LMH_ENABLE, 1);
+		WRITE_ONCE(lmh->reliability_status, rc);
+		if (rc)
+			dev_err(&pdev->dev, "LMH reliability enable: %d\n", rc);
+		rc = gts4l_lmh_write(lmh, GTS4L_LMH_CRNT, GTS4L_LMH_ENABLE, 1);
+		WRITE_ONCE(lmh->current_status, rc);
+		if (rc)
+			dev_err(&pdev->dev, "LMH current enable: %d\n", rc);
+	}
+	/* IRQ may have masked the line during initialization. Publish
+	 * completion before queuing work, regardless of command results. */
+	smp_store_release(&lmh->initialized, true);
+	queue_delayed_work(system_wq, &lmh->work, 0);
+	return 0;
+}''')
+p.write_text(s)
+(dest/"m14d2c3-lmh-algorithm-test.c").write_text(r'''#include <assert.h>
+#include <stdio.h>
+#include "gts4l-lmh-protocol.h"
+int main(void)
+{
+	unsigned int p[6];
+	assert(gts4l_lmh_payload(p,GTS4L_LMH_REL,GTS4L_LMH_ENABLE,1,0,0)==5 &&
+		p[0]==0x52454c00 && p[1]==0 && p[2]==0x454e424c && p[3]==1 && p[4]==1 && p[5]==0);
+	assert(gts4l_lmh_payload(p,GTS4L_LMH_CRNT,GTS4L_LMH_ENABLE,1,0,0)==5 &&
+		p[0]==0x43524e54 && p[1]==0 && p[2]==0x454e424c && p[3]==1 && p[4]==1 && p[5]==0);
+	puts("M14d2c3 REL/CRNT protocol: 2/2 host cases passed");
+	return 0;
+}
+''')
+print("M14d2c3 independent original REL/CRNT enables and IRQ initialization barrier generated")
+PY
+cc -Wall -Wextra -Werror -I"$donor/drivers/thermal" "$dest/m14d2c3-lmh-algorithm-test.c" -o "$dest/m14d2c3-lmh-algorithm-test"
+"$dest/m14d2c3-lmh-algorithm-test" | tee "$dest/m14d2c3-lmh-algorithm-test.log"
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
 config SEC_GTS4LWIFI_PROJECT
@@ -3970,7 +4068,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14d2c2b"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14d2c3"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -5093,6 +5191,26 @@ for dtb in sorted(dest.glob("*.dtb")):
         subprocess.run(["dtc","-I","dts","-O","dtb","-o",str(dtb),str(target)],stderr=err,check=True)
     assert parse(dtb)==final14d2c2b,(dtb,"M14d2c2b DT roundtrip changed properties")
     print("M14d2c2b",dtb.name,"2 LMH activation trial flags; original 85/84.5/65C thresholds and IRQs preserved")
+    # Original policy enables these algorithms when OSM is available.
+    # The legacy OSM driver populates these exact children after OPP setup.
+    assert final14d2c2b[thermal_path]["clock-names"]==b"osm\0"
+    osm_ref=cells(final14d2c2b[thermal_path]["clocks"])[0]
+    osm_paths=[p for p,v in final14d2c2b.items() if "phandle" in v and cells(v["phandle"])==[osm_ref]]
+    assert len(osm_paths)==1
+    for p in lmhp:
+        assert p.rsplit("/",1)[0]==osm_paths[0],(p,osm_paths)
+        put(p,"samsung,gts4l-lmh-rel-crnt-trial")
+    final14d2c3=parse(dtb)
+    assert set(final14d2c3)==set(final14d2c2b)
+    assert all(final14d2c3[p]==v for p,v in final14d2c2b.items() if p not in lmhp)
+    for p in lmhp:
+        assert final14d2c3[p]["samsung,gts4l-lmh-rel-crnt-trial"]==b""
+        assert {k:v for k,v in final14d2c3[p].items() if k!="samsung,gts4l-lmh-rel-crnt-trial"}==final14d2c2b[p]
+    with (dest/(dtb.stem+".m14d2c3.dtc.log")).open("w") as err:
+        subprocess.run(["dtc","-I","dtb","-O","dts","-o",str(target),str(dtb)],stderr=err,check=True)
+        subprocess.run(["dtc","-I","dts","-O","dtb","-o",str(dtb),str(target)],stderr=err,check=True)
+    assert parse(dtb)==final14d2c3,(dtb,"M14d2c3 DT roundtrip changed properties")
+    print("M14d2c3",dtb.name,"2 original OSM children; 4 independent REL/CRNT enable requests in trial")
     print("M11",dtb.name,"redirects",len(m11changes),"unmapped activated-provider references",len(m11unmapped),"active",sum(x[3].startswith("ACTIVE") for x in m11unmapped))
 
     report.extend((dtb.name,*x) for x in changes)
@@ -5164,6 +5282,9 @@ EOF
 cat > "$dest/M14D2C2B-BOOT-GATE.txt" <<'EOF'
 NOT FLASHABLE. M14d2c2b enables trial SCM thermal algorithm programming only after positive SCM command availability, explicit board flag, successful MMIO mapping and IRQ registration. Original enable/high/low/arm sequence, 85/84.5/65C thresholds, 10ms poll, OPP floor/ceil and WALT reporting, original IRQ acknowledgement. Failed or partial programming retains observation and IRQ monitoring; no rollback disables protection. No REL/CRNT algorithms, software LMH max-frequency caps or virtual limits_sensor ABI restored yet. OPP and WALT actual runtime availability, firmware command response semantics, startup/suspend/IRQ re-arm races and scheduler arbitration require hardware validation. No physical firmware calls or thermal testing performed. Prior boot blockers remain.
 EOF
+cat > "$dest/M14D2C3-BOOT-GATE.txt" <<'EOF'
+NOT FLASHABLE. Original REL and CRNT enable payloads independently attempted on each cluster after OSM parent population, successful IRQ setup and SCM command availability. Separate read-only return status, no disable/rollback, interrupt poll held until programming completes. Original algorithm requests preserved but cross-cluster ordering differs (each child programs its own REL then CRNT rather than REL both then CRNT both); firmware responses are transport status, not evidence of hardware enablement. Legacy configurable limits_sensor ABI, software LMH cap requests and cooling-device registration not restored. Runtime IRQ rearm, scheduler arbitration, suspend, OPP availability and all earlier hardware validation blockers remain. Do not boot.
+EOF
 # Refresh source manifest to include the actual activated DTS files.
 git add -A
 git diff --cached --stat > "$dest/source-diff-stat.txt"
@@ -5213,6 +5334,8 @@ printf 'M13c.2 section mismatch gate PASSED\n'
 # Validate the independently rebuilt binary and its embedded config.
 "${CROSS_COMPILE}readelf" -h "$out/vmlinux" > "$dest/m7-elf-header.txt"
 "${CROSS_COMPILE}nm" --defined-only "$out/vmlinux" > "$dest/m7-linked-symbols.txt"
+for sym in reliability_status_show current_status_show; do grep -Eq "[[:space:]]${sym}$" "$dest/m7-linked-symbols.txt"; done
+printf 'M14d2c3 independent LMH algorithm status interfaces linked\n'
 grep -Fxq 'CONFIG_SCHED_WALT=y' "$out/.config"
 grep -Fxq 'CONFIG_PM_OPP=y' "$out/.config"
 for sym in gts4l_lmh_poll gts4l_lmh_irq sched_update_cpu_freq_min_max; do grep -Eq "[[:space:]]${sym}$" "$dest/m7-linked-symbols.txt"; done
@@ -5296,5 +5419,5 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M14d2c2b.
+# No AK3 installer or boot image is produced at M14d2c3.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
