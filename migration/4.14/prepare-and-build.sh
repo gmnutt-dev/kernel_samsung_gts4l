@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M6.2: reproducible Samsung hardware graft onto the OnePlus CAF 4.14 kernel.
+# M7: clean-build and board compatibility audit; M6.2 driver code unchanged. Samsung hardware graft onto the OnePlus CAF 4.14 kernel.
 # Never flash this integration trial: compiling is not proof of board compatibility.
 set -euo pipefail
 dest="$(realpath "$1")"
@@ -39,7 +39,7 @@ checkout https://github.com/Inkypen79/kernel_samsung_gts4l.git "$samsung_rev" "$
 # Preserve out-of-tree build output at a stable path; clean when toolchain
 # or explicit clean-build request changes. Kbuild tracks source/config deps.
 toolchain_id="$(sha256sum "$TOOLCHAIN/bin/aarch64-linux-gnu-gcc" | cut -d ' ' -f1):$(gcc -dumpfullversion -dumpversion)"
-if [[ "${MIGRATION_CLEAN_BUILD:-0}" = 1 || ! -f "$work/toolchain-id" || "$(cat "$work/toolchain-id")" != "$toolchain_id" ]]; then
+if [[ "${MIGRATION_CLEAN_BUILD:-1}" = 1 || ! -f "$work/toolchain-id" || "$(cat "$work/toolchain-id")" != "$toolchain_id" ]]; then
     rm -rf -- "$out"
     printf '%s\n' "$toolchain_id" > "$work/toolchain-id"
     echo 'Kbuild: clean output'
@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstatus=compile-only integration trial, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M7\nstatus=clean-build and compatibility audit, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -1020,7 +1020,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m6.2"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m7"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -1044,6 +1044,190 @@ for opt in ARCH_MSM8998 SEC_GTS4LWIFI_PROJECT QCOM_KGSL QCOM_KGSL_OLD_BINARIES_C
         printf '%s=MISSING_OR_NOT_BUILT_IN\n' "$opt"
     fi
 done | tee "$dest/critical-config.txt"
+# M7: examine actual generated config and DTBs, without changing hardware
+# bindings. Reports are evidence for subsequent ports, not boot approval.
+python3 - "$donor" "$samsung" "$dest" <<'PY'
+from pathlib import Path
+import re, sys, struct, subprocess, collections, difflib, csv
+root, old, dest = map(Path, sys.argv[1:])
+def write(name, text):
+    (dest / name).write_text(text)
+def tsv(name, headers, rows):
+    with (dest/name).open("w", newline="") as f:
+        w = csv.writer(f, delimiter="\t", lineterminator="\n")
+        w.writerow(headers)
+        w.writerows(rows)
+def config(path):
+    d = {}
+    for line in path.read_text().splitlines():
+        m = re.match(r"CONFIG_(\w+)=(.*)",line)
+        if m: d[m[1]]=m[2]
+        m = re.match(r"# CONFIG_(\w+) is not set",line)
+        if m: d[m[1]]="n"
+    return d
+orig=config(old/"arch/arm64/configs/gts4lwifi_defconfig")
+new=config(dest/"kernel.config")
+mappings={
+ "USB_DWC3_QCOM":"USB_DWC3_MSM",
+ "COMMON_CLK_MSM":"COMMON_CLK_QCOM",
+ "SENSORS_QPNP_ADC_VOLTAGE":"QCOM_SPMI_VADC",
+}
+rows=[]
+for k in sorted(set(orig)|set(new)):
+    if orig.get(k)==new.get(k): continue
+    rows.append((k,orig.get(k,"absent"),new.get(k,"absent"),mappings.get(k,""),new.get(mappings.get(k,""),"absent") if k in mappings else ""))
+tsv("m7-config-diff.tsv",["option","Samsung_4.4","M7_4.14","candidate_renamed_option","candidate_value"],rows)
+groups={
+ "clock":["COMMON_CLK_QCOM","MSM_GCC_8998","MSM_MMCC_8998","MSM_GPUCC_8998","QCOM_CLK_SMD_RPM","COMMON_CLK_MSM"],
+ "boot_storage":["ARCH_MSM8998","REGULATOR","SPMI","SPMI_MSM_PMIC_ARB","MFD_SPMI_PMIC","SCSI_UFS_QCOM","SCSI_UFSHCD","EXT4_FS","F2FS_FS","BLK_DEV_INITRD","DEVTMPFS","EXFAT_FS"],
+ "power":["BATTERY_SAMSUNG","BATTERY_SAMSUNG_V2","MFD_S2MU004","MOTOR_S2MU004","IIO","QCOM_SPMI_VADC","QCOM_SPMI_ADC5","THERMAL","THERMAL_QPNP_ADC_TM","QCOM_SMD_RPM","MSM_RPM_SMD"],
+ "display":["QCOM_KGSL","QCOM_KGSL_OLD_BINARIES_COMPAT","ION","ION_LEGACY","FB_MSM_MDSS","FB_MSM_MDSS_SAMSUNG","PANEL_ANA38401_AMSA05RB01_WQXGA","MSM_VIDC_V4L2"],
+ "input_usb":["INPUT_WACOM","EPEN_WACOM_W9019","TOUCHSCREEN_FTS1BA90A","USB_DWC3_MSM","USB_DWC3_DUAL_ROLE","EXTCON","USB_CONFIGFS","USB_CONFIGFS_F_FS"],
+ "android":["ANDROID_BINDER_IPC","ANDROID_BINDERFS","ANDROID_BINDER_DEVICES","ASHMEM","MEMFD_CREATE","CGROUPS","MEMCG","MEMCG_SWAP","CGROUP_BPF","PSI","BPF","BPF_SYSCALL","BPF_JIT","SECCOMP","SECCOMP_FILTER","CHECKPOINT_RESTORE","ZRAM","ZRAM_DEF_COMP","ZSWAP","VNSWAP","IKCONFIG_PROC","COMPAT","COMPAT_VDSO","ANDROID_LOW_MEMORY_KILLER","ANDROID_LOW_MEMORY_KILLER_TNG"],
+ "connectivity_audio":["WLAN","CFG80211","CNSS","CNSS2","BT","SND_SOC_MSM8998","MSM_QDSP6_APRV2_RPMSG","WCD9XXX_CODEC_CORE","QCOM_SMEM","QCOM_QMI_HELPERS","QRTR","RPMSG_QCOM_GLINK_SMEM"],
+}
+tsv("m7-subsystem-config.tsv",["group","option","Samsung_4.4","M7_4.14"],((g,k,orig.get(k,"absent"),new.get(k,"absent")) for g,ks in groups.items() for k in ks))
+# Read the actual flattened binary DTB, including all nodes, inherited
+# status, exact cell widths and provider references. No DTS regex parser.
+def parse_fdt(p):
+    b=p.read_bytes()
+    magic,total,off,strings,*rest=struct.unpack_from(">10I",b)
+    assert magic==0xd00dfeed and total<=len(b),p
+    nodes={}; stack=[]
+    while off<total:
+        token=struct.unpack_from(">I",b,off)[0]; off+=4
+        if token==1:
+            e=b.index(0,off); name=b[off:e].decode(errors="replace"); off=(e+4)&~3
+            path=("/"+"/".join(stack[1:]+[name])) if stack else "/"
+            stack.append(name); nodes[path]={}
+        elif token==2: stack.pop()
+        elif token==3:
+            n,idx=struct.unpack_from(">II",b,off); off+=8
+            name=b[strings+idx:b.index(0,strings+idx)].decode(errors="replace")
+            path="/"+"/".join(stack[1:])
+            nodes[path][name]=b[off:off+n]; off=(off+n+3)&~3
+        elif token==4: pass
+        elif token==9: return nodes
+        else: raise ValueError((p,token,off))
+    raise ValueError("missing FDT_END")
+def strs(b): return b.rstrip(b"\0").decode(errors="replace").split("\0") if b else []
+def cells(b): return list(struct.unpack(">%dI"%(len(b)//4),b)) if len(b)%4==0 else []
+def active(path,nodes):
+    while True:
+        if strs(nodes[path].get("status",b"okay\0"))[0] not in ("okay","ok"): return False
+        if path=="/": return True
+        path=path.rsplit("/",1)[0] or "/"
+# Source-level compatible candidates, not a claim that matching driver is
+# built or successfully probes. Include DTSI match tables in a separate report
+# only when they are source files with actual literal compatible assignments.
+p=subprocess.run(["git","grep","-n","-E",r'\.compatible[[:space:]]*=',"--","*.c","*.h"],cwd=root,text=True,stdout=subprocess.PIPE,check=False)
+assert p.returncode in (0,1)
+compat=collections.defaultdict(set)
+for line in p.stdout.splitlines():
+    m=re.search(r'\.compatible\s*=\s*"([^"]+)"',line)
+    if m: compat[m[1]].add(line.split(":",1)[0])
+node_rows=[]; refs=[]; unresolved=[]; clk_rows=[]; adc_rows=[]; boot_rows=[]
+# Candidate clock translation: match old symbolic IDs to the actual
+# indexed gcc clock table, not just arbitrary integer header definitions.
+def defines(path):
+    if not path.exists(): return {}
+    return {k:int(v,0) for k,v in re.findall(r"^#define\s+(\w+)\s+(0x[0-9a-fA-F]+|\d+)\b",path.read_text(),re.M)}
+legacy=defines(old/"include/dt-bindings/clock/msm-clocks-8998.h")
+legacy_by_id=collections.defaultdict(list)
+for k,v in legacy.items(): legacy_by_id[v].append(k)
+gcc=root/"drivers/clk/qcom/gcc-msm8998.c"
+gcc_header=defines(root/"include/dt-bindings/clock/qcom,gcc-msm8998.h")
+gcc_candidates=collections.defaultdict(list)
+for sym,field in re.findall(r"\[(\w+)\]\s*=\s*&(\w+)\.clkr",gcc.read_text()):
+    if sym in gcc_header: gcc_candidates[field].append((sym,gcc_header[sym]))
+for dtb in sorted(dest.glob("*.dtb")):
+    nodes=parse_fdt(dtb)
+    handles={}
+    for path,props in nodes.items():
+        h=cells(props.get("phandle",props.get("linux,phandle",b"")))
+        if h:
+            if h[0] in handles: unresolved.append((dtb.name,path,"phandle",hex(h[0]),"duplicate",handles[h[0]]))
+            handles[h[0]]=path
+    for path,props in nodes.items():
+        enabled=active(path,nodes)
+        cs=strs(props.get("compatible",b""))
+        matches=sorted({f for s in cs for f in compat.get(s,[])})
+        if cs: node_rows.append((dtb.name,path,enabled,";".join(cs),";".join(matches),"literal candidate" if matches else "no literal source match"))
+        if not enabled: continue
+        for prop,val in props.items():
+            if prop in ("clocks","assigned-clocks","assigned-clock-parents","resets","power-domains","iommus","phys","dmas","io-channels","interrupts-extended","extcon","memory-region","interrupt-parent") or prop.endswith("-supply") or prop.endswith("-gpios") or prop.endswith("-gpio"):
+                widths={"clocks":"#clock-cells","assigned-clocks":"#clock-cells","assigned-clock-parents":"#clock-cells","resets":"#reset-cells","power-domains":"#power-domain-cells","iommus":"#iommu-cells","phys":"#phy-cells","dmas":"#dma-cells","io-channels":"#io-channel-cells","interrupts-extended":"#interrupt-cells"}
+                width=widths.get(prop,"#gpio-cells" if prop.endswith(("-gpios","-gpio")) else None)
+                arr=cells(val); i=0; index=0
+                names=strs(props.get({"clocks":"clock-names","resets":"reset-names","io-channels":"io-channel-names"}.get(prop,""),b""))
+                while i<len(arr):
+                    h=arr[i]; i+=1
+                    if not h:
+                        if prop not in ("assigned-clocks","assigned-clock-parents"): unresolved.append((dtb.name,path,prop,"0","zero phandle",""))
+                        index+=1; continue
+                    provider=handles.get(h)
+                    if provider is None:
+                        unresolved.append((dtb.name,path,prop,hex(h),"provider not found","")); break
+                    pp=nodes[provider]; sizes=cells(pp.get(width,b"")) if width else [0]
+                    if not sizes:
+                        unresolved.append((dtb.name,path,prop,hex(h),"missing "+str(width),provider)); break
+                    n=sizes[0]
+                    if i+n>len(arr):
+                        unresolved.append((dtb.name,path,prop,hex(h),"truncated specifier",provider)); break
+                    args=arr[i:i+n]; i+=n
+                    pcs=strs(pp.get("compatible",b""))
+                    name=names[index] if index<len(names) else ""
+                    refs.append((dtb.name,path,prop,name,provider,";".join(pcs),",".join(hex(x) for x in args),active(provider,nodes)))
+                    if prop in ("clocks","assigned-clocks","assigned-clock-parents") and args:
+                        for arg in args:
+                            syms=legacy_by_id.get(arg,[])
+                            candidates=[]
+                            if any(x.startswith("qcom,gcc-8998") for x in pcs):
+                                for sym in syms: candidates+=gcc_candidates.get(sym.removeprefix("clk_"),[])
+                            clk_rows.append((dtb.name,path,prop,name,provider,hex(arg),";".join(syms),";".join("%s=%d"%x for x in candidates),"candidate only" if candidates else "needs review"))
+                    index+=1
+        if any("battery" in x or "vadc" in x or "adc-tm" in x for x in cs):
+            adc_rows.append((dtb.name,path,";".join(cs),";".join(strs(props.get("io-channel-names",b""))),";".join(k for k in props if "adc" in k or "therm" in k)))
+        if any(re.search(r"gcc|clock|rpm|ufs|vadc|adc-tm|mdss|kgsl|smmu|spmi|regulator",x) for x in cs):
+            boot_rows.append((dtb.name,path,";".join(cs),";".join(matches)))
+tsv("m7-dt-compatible.tsv",["dtb","node","enabled","compatible","literal_source_candidates","status"],node_rows)
+tsv("m7-dt-references.tsv",["dtb","consumer","property","name","provider","provider_compatible","specifier","provider_enabled"],refs)
+tsv("m7-dt-reference-issues.tsv",["dtb","node","property","phandle","issue","provider"],unresolved)
+tsv("m7-clock-translation-candidates.tsv",["dtb","consumer","property","name","provider","legacy_id","legacy_symbols","candidate_native_index","status"],clk_rows)
+tsv("m7-battery-adc.tsv",["dtb","node","compatible","io_channel_names","adc_related_properties"],adc_rows)
+tsv("m7-boot-critical-bindings.tsv",["dtb","node","compatible","literal_source_candidates"],boot_rows)
+# Compare exact vendor-facing definitions; presence and text equality are
+# not ABI proof (structure layout, ioctl encodings and behavior need review).
+uapi=["include/uapi/linux/msm_kgsl.h","include/uapi/linux/msm_mdp.h","include/uapi/linux/msm_mdp_ext.h","include/uapi/linux/msm_ion.h","include/uapi/linux/ion.h","drivers/staging/android/uapi/ion.h","include/uapi/linux/videodev2.h","include/uapi/linux/msm_vidc.h","include/uapi/linux/qseecom.h","include/uapi/linux/android/binder.h","include/uapi/linux/android/binderfs.h","include/uapi/linux/input-event-codes.h","include/uapi/linux/sync_file.h"]
+ur=[]; diffs=[]
+for rel in uapi:
+    a,b=old/rel,root/rel
+    aa=a.read_text(errors="replace").splitlines() if a.exists() else []
+    bb=b.read_text(errors="replace").splitlines() if b.exists() else []
+    ur.append((rel,a.exists(),b.exists(),"identical" if a.exists() and b.exists() and aa==bb else "review"))
+    if aa!=bb: diffs.extend(difflib.unified_diff(aa,bb,fromfile="4.4/"+rel,tofile="4.14/"+rel,lineterm=""))
+tsv("m7-uapi-inventory.tsv",["path","Samsung_4.4","M7_4.14","status"],ur)
+write("m7-uapi.diff","\n".join(diffs)+"\n")
+# Android interfaces: exact source evidence, no assumptions about running
+# userspace or backports based on version number alone.
+checks={"mm/memcontrol.c":["memory_files","swap.max","memory.reclaim","memory.high"],"fs/proc/task_mmu.c":["RssAnon","RssFile","RssShmem"],"include/uapi/linux/capability.h":["CAP_CHECKPOINT_RESTORE","CAP_BPF","CAP_PERFMON","CAP_LAST_CAP"],"kernel/sched/psi.c":["psi_trigger_create","psi_poll"],"include/uapi/linux/bpf.h":["BPF_MAP_TYPE","BPF_PROG_TYPE_CGROUP"],"drivers/android/binder.c":["binderfs"]}
+lines=[]
+for rel,terms in checks.items():
+    p=root/rel
+    data=p.read_text(errors="replace").splitlines() if p.exists() else []
+    for term in terms:
+        hits=[f"{i+1}:{l.strip()}" for i,l in enumerate(data) if term in l]
+        lines.append((rel,term,p.exists(),"; ".join(hits[:12]) if hits else "not found at this path"))
+tsv("m7-android-source-checks.tsv",["source","term","file_exists","matches"],lines)
+write("M7-BOOT-BLOCKERS.txt","""NOT FLASHABLE. Clean compilation is not board validation.
+Known blocker: legacy GCC compatible and hashed clock identifiers differ from donor indexed bindings. Candidate mappings are not applied.
+Known blocker: Samsung QPNP ADC consumer lacks verified IIO channel mappings, calibration and compatible provider.
+Pending: panel on/off/brightness and ESD callbacks, power sequencing, RPM/regulator bindings, IRQ and reserved-memory ownership, UFS and USB PHY, vendor ioctl/layout compatibility, Android 17 runtime requirements.
+Reports of literal compatible matches are not proof of binding, configuration or probe success. Missing matches can be legitimate generic nodes, macros, or alternative drivers.
+Device-tree references report structural candidates/issues, not semantic validation. GPIO-like vendor properties may require manual interpretation.
+""")
+print("M7 audit:",len(rows),"config differences;",len(node_rows),"compatible nodes;",len(refs),"provider references;",len(unresolved),"structural reference issues;",len(clk_rows),"clock entries across revisions")
+PY
 # Keep compiling independent objects after an error to expose integration blockers.
 jobs="$(nproc)"
 if (( jobs > 24 )); then jobs=24; fi
@@ -1069,8 +1253,29 @@ PY
     done < "$dest/unresolved-symbols.txt" > "$dest/symbol-source-matches.txt"
     exit "$build_rc"
 fi
+# Validate the independently rebuilt binary and its embedded config.
+"${CROSS_COMPILE}readelf" -h "$out/vmlinux" > "$dest/m7-elf-header.txt"
+"${CROSS_COMPILE}nm" --defined-only "$out/vmlinux" > "$dest/m7-linked-symbols.txt"
+cp "$out/System.map" "$dest/System.map"
+"$donor/scripts/extract-ikconfig" "$out/arch/arm64/boot/Image.gz" > "$dest/m7-embedded.config"
+cmp "$out/.config" "$dest/m7-embedded.config"
+gzip -t "$out/arch/arm64/boot/Image.gz"
+# Correlate literal compatible candidates with built object files. This is
+# evidence of compilation only; probe and module/runtime compatibility remain untested.
+python3 - "$out" "$dest" <<'PY'
+from pathlib import Path
+import csv, sys
+out,dest=map(Path,sys.argv[1:])
+with (dest/"m7-dt-compatible.tsv").open() as f, (dest/"m7-dt-compiled-candidates.tsv").open("w") as g:
+    r=csv.DictReader(f,delimiter="\t")
+    w=csv.writer(g,delimiter="\t",lineterminator="\n")
+    w.writerow(["dtb","node","enabled","compatible","compiled_object_candidates"])
+    for row in r:
+        files=[p for p in row["literal_source_candidates"].split(";") if p.endswith(".c") and (out/Path(p).with_suffix(".o")).exists()]
+        w.writerow([row["dtb"],row["node"],row["enabled"],row["compatible"],";".join(files)])
+PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M6.2.
+# No AK3 installer or boot image is produced at M7.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config > SHA256SUMS)
