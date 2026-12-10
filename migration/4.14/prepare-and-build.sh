@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M15c\nstatus=Native Android ABI source configuration and linked binary inventory, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M16a\nstatus=Raw boot payload verification and original boot inspection tooling, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -6249,7 +6249,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m15c"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m16a"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -8035,5 +8035,158 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M15c.
+# M16a: verify complete boot payload, not a flashable Android boot image.
+# The previous 4.4 AK3 package deliberately kept the installed DTB.
+# For this migration the new translated DTBs must travel with the kernel.
+python3 - "$dest" <<'PY'
+from pathlib import Path
+import csv,hashlib,struct,subprocess,sys,zlib
+d=Path(sys.argv[1])
+def sha(b):
+    return hashlib.sha256(b).hexdigest()
+gz=(d/"Image.gz").read_bytes()
+joined=(d/"Image.gz-dtb").read_bytes()
+decoder=zlib.decompressobj(16+zlib.MAX_WBITS)
+raw=decoder.decompress(joined)+decoder.flush()
+assert decoder.eof and not decoder.unconsumed_tail
+consumed=len(joined)-len(decoder.unused_data)
+assert consumed==len(gz) and joined[:consumed]==gz
+assert len(raw)>=64 and raw[56:60]==b"ARM\x64", "not an arm64 Image"
+text_offset,image_size,flags=struct.unpack_from("<QQQ",raw,8)
+names=["msm8998-sec-gts4lwifi-r02.dtb","msm8998-sec-gts4lwifi-r04.dtb","msm8998-sec-gts4lwifi-r06.dtb"]
+rows=[]
+offset=consumed
+for name in names:
+    b=(d/name).read_bytes()
+    magic,size=struct.unpack_from(">II",b)
+    assert magic==0xd00dfeed and size==len(b) and joined[offset:offset+size]==b,(name,offset,size)
+    def prop(p,kind):
+        return subprocess.check_output(["fdtget","-t",kind,str(d/name),"/",p],text=True).strip()
+    model=prop("model","s")
+    msm=prop("qcom,msm-id","x")
+    board=prop("qcom,board-id","x")
+    rows.append((name,offset,size,sha(b),model,msm,board))
+    offset+=size
+assert offset==len(joined), "unaccounted appended payload bytes"
+with (d/"m16a-boot-payload.tsv").open("w") as f:
+    w=csv.writer(f,delimiter="\t",lineterminator="\n")
+    w.writerow(["dtb","offset","bytes","sha256","model","qcom_msm_id","qcom_board_id"])
+    w.writerows(rows)
+(d/"m16a-boot-payload.txt").write_text(
+    "NOT FLASHABLE. Raw kernel payload only, not an Android boot image.\n"
+    +"Image.gz bytes="+str(len(gz))+"\nImage.gz sha256="+sha(gz)
+    +"\nImage.gz-dtb bytes="+str(len(joined))+"\nImage.gz-dtb sha256="+sha(joined)
+    +"\nUncompressed Image bytes="+str(len(raw))+"\nARM64 text_offset="+hex(text_offset)
+    +"\nARM64 image_size="+hex(image_size)+"\nARM64 flags="+hex(flags)
+    +"\nThree complete FDT blobs verified in original Wi-Fi revision order.\n"
+    +"Original boot header, actual DTB placement, ramdisk, AVB and partition size not yet verified.\n")
+print("M16a raw payload gate PASSED:",len(gz),"gzip bytes;",len(joined),"combined bytes; 3 complete DTBs")
+PY
+# A non-mutating host tool to inspect the exact backed-up boot partition.
+# Do not infer header layout from Android release or change AVB metadata.
+cat > "$dest/m16a-inspect-boot.py" <<'PY'
+#!/usr/bin/env python3
+import hashlib,json,struct,sys,zlib
+from pathlib import Path
+def inspect(b):
+    if len(b)<1632 or b[:8]!=b"ANDROID!":
+        raise ValueError("Expected Android legacy boot header at offset zero")
+    kernel,ka,ramdisk,ra,second,sa,tags,page,version,os_version=struct.unpack_from("<10I",b,8)
+    if version not in (0,1,2):
+        raise ValueError("Unsupported or ambiguous legacy header version: "+str(version))
+    header_len={0:1632,1:1648,2:1660}[version]
+    if page<2048 or page>65536 or page&(page-1) or page<header_len or len(b)<page:
+        raise ValueError("Invalid page/header size")
+    if version and struct.unpack_from("<I",b,1644)[0]!=header_len:
+        raise ValueError("Unexpected declared boot header size")
+    align=lambda n:(n+page-1)//page*page
+    sections={}
+    offset=page
+    for name,size in (("kernel",kernel),("ramdisk",ramdisk),("second",second)):
+        if offset+size>len(b):
+            raise ValueError("Truncated "+name)
+        sections[name]={"offset":offset,"size":size,"sha256":hashlib.sha256(b[offset:offset+size]).hexdigest()}
+        offset+=align(size)
+    if version>=1:
+        size,pos=struct.unpack_from("<IQ",b,1632)
+        if size:
+            if pos!=offset or pos+size>len(b):
+                raise ValueError("Unexpected recovery DTBO layout")
+            sections["recovery_dtbo"]={"offset":pos,"size":size}
+            offset+=align(size)
+    if version==2:
+        size,addr=struct.unpack_from("<IQ",b,1648)
+        if offset+size>len(b):
+            raise ValueError("Truncated separate DTB")
+        sections["dtb"]={"offset":offset,"size":size,"address":hex(addr)}
+        offset+=align(size)
+    k=b[page:page+kernel]
+    appended=[]
+    if k.startswith(b"\x1f\x8b"):
+        dec=zlib.decompressobj(16+zlib.MAX_WBITS)
+        dec.decompress(k)
+        if not dec.eof:
+            raise ValueError("Truncated kernel gzip")
+        tail=dec.unused_data
+        pos=kernel-len(tail)
+        while tail.startswith(b"\xd0\x0d\xfe\xed") and len(tail)>=40:
+            size=struct.unpack_from(">I",tail,4)[0]
+            if size<40 or size>len(tail):
+                raise ValueError("Invalid appended FDT length")
+            appended.append({"offset_within_kernel":pos,"size":size,"sha256":hashlib.sha256(tail[:size]).hexdigest()})
+            tail=tail[size:]
+            pos+=size
+        suffix={"gzip_bytes":kernel-len(dec.unused_data),"appended_dtbs":appended,"unparsed_tail_bytes":len(tail)}
+    else:
+        suffix={"kernel_format":"not gzip; inspect with original tooling"}
+    footer=None
+    if len(b)>=64 and b[-64:-60]==b"AVBf":
+        major,minor,original,vbmeta,size=struct.unpack_from(">IIQQQ",b,len(b)-60)
+        if original>vbmeta or vbmeta+size>len(b)-64 or original<page+kernel:
+            raise ValueError("Invalid AVB footer bounds")
+        footer={"version":f"{major}.{minor}","original_image_size":original,"vbmeta_offset":vbmeta,"vbmeta_size":size}
+    return {"bytes":len(b),"sha256":hashlib.sha256(b).hexdigest(),"header_version":version,"page_size":page,
+            "addresses":{"kernel":hex(ka),"ramdisk":hex(ra),"second":hex(sa),"tags":hex(tags)},
+            "os_version_raw":hex(os_version),"sections":sections,"kernel_layout":suffix,
+            "avb_footer_at_end":footer,"aligned_payload_end":offset,
+            "warning":"Inspection only; no signature validation or flashability determination."}
+if __name__=="__main__":
+    if len(sys.argv)!=2:
+        sys.exit("usage: python3 m16a-inspect-boot.py original-boot.img")
+    try:
+        print(json.dumps(inspect(Path(sys.argv[1]).read_bytes()),indent=2))
+    except (ValueError,struct.error,zlib.error) as exc:
+        sys.exit(str(exc))
+PY
+python3 - "$dest" <<'PY'
+import gzip,runpy,struct,sys
+from pathlib import Path
+d=Path(sys.argv[1])
+inspect=runpy.run_path(str(d/"m16a-inspect-boot.py"))["inspect"]
+page=2048
+g=gzip.compress(b"synthetic kernel")
+dt=struct.pack(">II",0xd00dfeed,40)+bytes(32)
+k=g+dt
+h=bytearray(page)
+h[:8]=b"ANDROID!"
+struct.pack_into("<10I",h,8,len(k),0x8000,3,0,0,0,0,page,0,0)
+b=bytes(h)+k+bytes(page-len(k))+b"ram"+bytes(page-3)
+r=inspect(b)
+assert r["header_version"]==0 and r["sections"]["ramdisk"]["offset"]==2*page
+assert r["kernel_layout"]["appended_dtbs"][0]["offset_within_kernel"]==len(g)
+assert r["kernel_layout"]["unparsed_tail_bytes"]==0
+for bad in (b"bad",b[:page+len(k)-1]):
+    try:
+        inspect(bad)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("accepted malformed fixture")
+print("M16a boot inspection synthetic legacy header, appended DTB and truncated input tests passed")
+PY
+cat > "$dest/M16A-BOOT-PREFLIGHT.txt" <<'EOF'
+NOT FLASHABLE. The complete gzip kernel and all three translated Wi-Fi DTBs are byte-verified. This is not a boot.img and must not be sent to Odin or flashed to boot.
+Before packaging: acquire the exact currently working SM-T830 boot partition image and independent verified restore path. Inspect header version, page size, ramdisk, DTB placement, original AVB/footer metadata and partition capacity. Do not reuse the older AK3 kernel-only recipe or retain an incompatible 4.4 DTB. No assumption of AVB bypass, no change to verified boot, no partition writes. Retain known-good recovery and boot backup off-device. Source/build validation does not establish runtime thermal protection or hardware correctness; unresolved driver, Android and power issues remain.
+EOF
+# No AK3 installer or boot image is produced at M16a.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
