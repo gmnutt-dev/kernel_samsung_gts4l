@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M0: reproducible Samsung hardware graft onto the OnePlus CAF 4.14 kernel.
+# M1: reproducible Samsung hardware graft onto the OnePlus CAF 4.14 kernel.
 # Never flash this integration trial: compiling is not proof of board compatibility.
 set -euo pipefail
 dest="$(realpath "$1")"
@@ -67,7 +67,87 @@ import drivers/input/touchscreen/stm_fts1ba90a \
        'include/linux/usb/manager/*' 'include/linux/usb/notify*' \
        'include/linux/usb/usblog*' 'include/linux/input/tui*' \
        'include/linux/input/sec*' 'include/linux/input/wacom*' \
-       include/linux/t-base-tui.h
+       include/linux/t-base-tui.h include/linux/wakelock.h \
+       include/linux/usb_notify.h include/linux/host_notify.h \
+       include/linux/vbus_notifier.h 'include/linux/mfd/samsung/*'
+# M1: use existing wakeup_source implementation; legacy header is a wrapper.
+# Apply narrowly scoped edits against the pinned donor and Samsung files.
+python3 - "$donor" <<'PY'
+from pathlib import Path
+import re, sys
+root = Path(sys.argv[1])
+def edit(path, old, new, count=1):
+    p = root / path
+    s = p.read_text()
+    assert s.count(old) == count, (path, old, s.count(old))
+    p.write_text(s.replace(old, new))
+def regex(path, pattern, replacement, count=1):
+    p = root / path
+    s,n = re.subn(pattern, replacement, p.read_text(), flags=re.M)
+    assert n == count, (path, pattern, n)
+    p.write_text(s)
+# Add numeric property before the string-property range; sysfs indexes
+# its attribute array by the enum value. Keep both definitions in sync.
+edit("include/linux/power_supply.h", "\tPOWER_SUPPLY_PROP_CHARGE_COUNTER_EXT,", "\tPOWER_SUPPLY_PROP_POWER_DESIGN,\n\tPOWER_SUPPLY_PROP_CHARGE_COUNTER_EXT,")
+edit("drivers/power/supply/power_supply_sysfs.c", "\tPOWER_SUPPLY_ATTR(charge_counter_ext),", "\tPOWER_SUPPLY_ATTR(power_design),\n\tPOWER_SUPPLY_ATTR(charge_counter_ext),")
+# Use the checked power_supply API rather than an unchecked callback.
+edit("drivers/battery_v2/sec_battery_data.c", "psy->desc->set_property(psy, POWER_SUPPLY_PROP_POWER_DESIGN, &value);", "power_supply_set_property(psy, POWER_SUPPLY_PROP_POWER_DESIGN, &value);")
+# Restore input logging via dev_*; no fake success for hardware functions.
+# SECLOG is only a diagnostic prefix in this compatibility layer.
+p = root / "include/linux/input.h"
+s = p.read_text()
+pos = s.rfind("#endif")
+assert pos >= 0
+p.write_text(s[:pos] + """
+/* Samsung driver logging compatibility for the migration. */
+#ifndef SECLOG
+#define SECLOG "sec"
+#endif
+#ifndef input_err
+#define input_err(mode, dev, fmt, ...) dev_err(dev, fmt, ##__VA_ARGS__)
+#define input_info(mode, dev, fmt, ...) dev_info(dev, fmt, ##__VA_ARGS__)
+#define input_dbg(mode, dev, fmt, ...) dev_dbg(dev, fmt, ##__VA_ARGS__)
+#endif
+""" + "\n" + s[pos:])
+# Use the donor's native fence headers. The imported panel common header
+# has no active declarations using legacy sync_fence/sw_sync types.
+edit("drivers/video/fbdev/msm/samsung/ss_dsi_panel_common.h", "#include <linux/sync.h>\n#include <linux/sw_sync.h>", "#include <linux/dma-fence.h>\n#include <linux/sync_file.h>")
+# DP AUX uses no legacy msm-clk API in this source.
+edit("drivers/video/fbdev/msm/mdss_dp_aux.c", "#include <linux/clk/msm-clk.h>\n", "")
+# The donor moved IRQ helpers into the non-WALT branch by mistake.
+p = root / "kernel/sched/sched.h"
+s = p.read_text()
+start = s.index("#ifdef HAVE_SCHED_AVG_IRQ\nstatic inline unsigned long cpu_util_irq")
+end = s.index("#endif", start) + len("#endif")
+block = s[start:end]
+s = s[:start] + s[end:]
+anchor = "#endif\t/* CONFIG_SCHED_WALT */"
+pos = s.index(anchor, start) + len(anchor)
+s = s[:pos] + "\n\n" + block + s[pos:]
+p.write_text(s)
+# NTFS uses the raw version value, not the queried-bit encoding.
+for file in ["fs/ntfs/inode.c", "fs/ntfs/mft.c"]:
+    edit(file, "vi->i_version = 1;", "atomic64_set(&vi->i_version, 1);")
+# Fix the malformed inline fallbacks, without changing enabled codec code.
+p = root / "techpack/audio/asoc/codecs/wsa881x.h"
+s = p.read_text()
+a,b = s.split("#else",1)
+b = b.replace("extern int wsa881x_set_channel_map(", "static inline int wsa881x_set_channel_map(")
+b = b.replace("u8 *port_type);", "u8 *port_type)")
+b = b.replace("extern int wsa881x_codec_info_create_codec_entry(", "static inline int wsa881x_codec_info_create_codec_entry(")
+b = b.replace("void wsa881x_regmap_defaults(", "static inline void wsa881x_regmap_defaults(")
+p.write_text(a+"#else"+b)
+# ACPI must use the ACPI-aware initializer, not an OF-only node.
+edit("drivers/irqchip/irq-gic-v3.c", "gicv2m_init_gicv3(&node->fwnode, gic_data.domain);", "gicv2m_init(domain_handle, gic_data.domain);")
+# Matching enabled-config accessor, using the donor's actual state.
+edit("drivers/power/reset/msm-poweroff.c", "static void enable_emergency_dload_mode(void)\n{\n\tint ret;", "static bool get_dload_mode(void)\n{\n\treturn dload_mode_enabled;\n}\n\nstatic void enable_emergency_dload_mode(void)\n{\n\tint ret;")
+# QDSS gadget belongs to the existing endpoint owner.
+edit("drivers/usb/gadget/function/u_qdss.c", "struct f_qdss *qdss = data_ep->driver_data;", "struct f_qdss *qdss = data_ep->driver_data;\n\tstruct usb_gadget *gadget = qdss->gadget;")
+edit("drivers/usb/gadget/function/u_qdss.c", "struct f_qdss *qdss = ep->driver_data;\n\tint res = 0;", "struct f_qdss *qdss = ep->driver_data;\n\tstruct usb_gadget *gadget = qdss->gadget;\n\tint res = 0;")
+edit("drivers/usb/gadget/function/u_qdss.c", "int uninit_data(struct usb_ep *ep)\n{\n\tint res = 0;", "int uninit_data(struct usb_ep *ep)\n{\n\tstruct f_qdss *qdss = ep->driver_data;\n\tstruct usb_gadget *gadget = qdss->gadget;\n\tint res = 0;")
+# Normalize the bit mask to boolean (destination may be a 1-bit field).
+edit("drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_api.c", "ft_session->limRmfEnabled = parse_rsn.RSN_Cap[0] & 0x80;", "ft_session->limRmfEnabled = !!(parse_rsn.RSN_Cap[0] & 0x80);")
+PY
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
 config SEC_GTS4LWIFI_PROJECT
@@ -168,7 +248,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m0"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m1"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -199,5 +279,5 @@ make O="$out" HOSTCC="gcc -fcommon" -k -j"$jobs" Image.gz
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M0.
+# No AK3 installer or boot image is produced at M1.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config > SHA256SUMS)
