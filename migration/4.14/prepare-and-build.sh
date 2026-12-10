@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M14d3b2b3b1\nstatus=ADC-TM live comparator control and legacy ABI audit, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M14d3b2b3b2\nstatus=ADC-TM driver-local legacy trip sysfs trial, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -5627,6 +5627,355 @@ print("M14d3b2b3b1 explicit live comparator control and legacy ABI inventory gen
 PY
 cc -O2 -Wall -Wextra -Werror -I"$donor/drivers/thermal" "$dest/m14d3b2b3b1-control-test.c" -o "$dest/m14d3b2b3b1-control-test"
 "$dest/m14d3b2b3b1-control-test" | tee "$dest/m14d3b2b3b1-control-test.log"
+# M14d3b2b3b2: driver-local Samsung trip sysfs compatibility.
+# Keep native thermal core and temperature units unchanged.
+python3 - "$donor" "$samsung" "$dest" <<'PY'
+from pathlib import Path
+import sys
+root,old,dest=map(Path,sys.argv[1:])
+thermal=root/"drivers/thermal"
+legacy=(old/"drivers/thermal/thermal_core.c").read_text()
+common=(old/"drivers/hwmon/qpnp-adc-common.c").read_text()
+hdr=(old/"include/linux/qpnp/qpnp-adc.h").read_text()
+assert "ADC_TM_TRIP_HIGH_WARM = 0" in hdr
+assert "ADC_TM_TRIP_LOW_COOL," in hdr
+assert 'return sprintf(buf, "configurable_hi\\n");' in legacy
+assert 'return sprintf(buf, "configurable_low\\n");' in legacy
+assert "param->low_thr_temp, &param->low_thr_voltage" in common
+p=thermal/"gts4l-adc-tm-policy.h"
+s=p.read_text()
+assert s.count("#endif\n")==1
+s=s.replace("#endif\n",r'''/* Legacy trip values are signed whole Celsius, not native mC.
+ * Unconfigured endpoints are never armed. */
+static inline int gts4l_tm_legacy_code(int c, unsigned int *raw)
+{
+	if (c < -40 || c > 125)
+		return -1;
+	return gts4l_tm_mc_to_raw(c*1000,raw);
+}
+static inline int gts4l_tm_legacy_block(unsigned int slot,
+	int cool, int warm, unsigned int mask,
+	const unsigned char old[8], unsigned char next[8])
+{
+	static const unsigned char channels[]={0x4d,0x51,0x4c};
+	unsigned int lo=0, hi=0;
+	unsigned char b[8];
+	unsigned int i;
+
+	if (slot<1 || slot>3 || !mask || (mask&~3U))
+		return -1;
+	if ((mask&1) && gts4l_tm_legacy_code(warm,&lo))
+		return -1;
+	if ((mask&2) && gts4l_tm_legacy_code(cool,&hi))
+		return -1;
+	if (mask==3 && (cool>=warm || lo>=hi))
+		return -1;
+	for (i=0;i<8;i++)
+		b[i]=old[i];
+	b[0]=channels[slot-1];
+	if (mask&1) {
+		b[1]=lo&255; b[2]=lo>>8;
+	}
+	if (mask&2) {
+		b[3]=hi&255; b[4]=hi>>8;
+	}
+	b[5]=1;
+	b[6]=(old[6]&0xc0)|0x12;
+	b[7]=(old[7]&0x7c)|0x80|mask;
+	for (i=0;i<8;i++)
+		next[i]=b[i];
+	return 0;
+}
+#endif
+''')
+p.write_text(s)
+p=thermal/"gts4l-adc-tm-measure.c"
+s=p.read_text()
+def edit(a,b):
+    global s
+    assert s.count(a)==1,(a,s.count(a))
+    s=s.replace(a,b)
+edit("struct gts4l_tm_sensor {\n\tstruct iio_channel *adc;",r'''struct gts4l_tm;
+struct gts4l_tm_sensor {
+	struct gts4l_tm *tm;
+	unsigned int slot;
+	int trip[2];
+	unsigned int valid, requested;
+	bool mode;
+	struct iio_channel *adc;''')
+edit("bool irq_owned, irq_disabled, stopping, saved, fault;","bool irq_owned, irq_disabled, stopping, saved, fault, legacy_owner;")
+# Extend the existing transaction encoder, retaining the diagnostic path.
+edit("const int cool[4], const int warm[4])","const int cool[4], const int warm[4],\n\t\t       const unsigned int masks[4])")
+edit("if (gts4l_tm_prepare(slot,cool[slot],warm[slot],\n\t\t\t\t     tm->original[slot],next[slot]))\n\t\t\treturn -EINVAL;",r'''if (masks) {
+			if (gts4l_tm_legacy_block(slot,cool[slot],warm[slot],
+					masks[slot],tm->original[slot],next[slot]))
+				return -EINVAL;
+		} else if (gts4l_tm_prepare(slot,cool[slot],warm[slot],
+					    tm->original[slot],next[slot])) {
+			return -EINVAL;
+		}''')
+edit("rc=gts4l_tm_arm(tm,slots,cool,warm);","rc=gts4l_tm_arm(tm,slots,cool,warm,NULL);")
+# Keep diagnostic and legacy clients from manipulating each other's bank.
+edit("if (tm->stopping) {\n\t\trc = -EBUSY;\n\t} else if (sysfs_streq(buf,\"disarm\"))","if (tm->stopping || tm->legacy_owner) {\n\t\trc = -EBUSY;\n\t} else if (sysfs_streq(buf,\"disarm\"))")
+edit("rc = gts4l_tm_control_live(tm,slot,bit,enable);","rc = tm->legacy_owner ? -EBUSY :\n\t\tgts4l_tm_control_live(tm,slot,bit,enable);")
+# Synchronize one-shot requests with IRQ masking before notification.
+edit("tm->hits[slot] = hit;","tm->hits[slot] = hit;\n\t\tif (tm->legacy_owner)\n\t\t\ttm->sensor[slot-1].requested &= ~hit;")
+# On any hardware fault clear requested software state, not configured values.
+edit("static void gts4l_tm_fault(struct gts4l_tm *tm)\n{\n\ttm->fault = true;",r'''static void gts4l_tm_fault(struct gts4l_tm *tm)
+{
+	unsigned int i;
+
+	tm->fault = true;
+	if (tm->legacy_owner)
+		for (i=0;i<3;i++)
+			tm->sensor[i].requested=0;''')
+edit("static DEVICE_ATTR_WO(threshold_control);",r'''static DEVICE_ATTR_WO(threshold_control);
+/* Legacy attributes live on the thermal zone device, not the PMIC parent.
+ * Native zone has zero core-managed trips: no fabricated critical trips,
+ * and no shared thermal core changes. All stores serialize on bank lock. */
+static int gts4l_tm_legacy_apply(struct gts4l_tm *tm)
+{
+	int cool[4]={0},warm[4]={0},rc;
+	unsigned int masks[4]={0},slots=0,i,raw;
+	struct gts4l_tm_sensor *sensor;
+
+	if (!threshold_trial)
+		return -EOPNOTSUPP;
+	if (tm->stopping || tm->fault || (tm->saved && !tm->legacy_owner))
+		return -EBUSY;
+	for (i=1;i<=3;i++) {
+		sensor=&tm->sensor[i-1];
+		if (!sensor->mode || !sensor->requested)
+			continue;
+		masks[i]=sensor->requested;
+		warm[i]=sensor->trip[0];
+		cool[i]=sensor->trip[1];
+		if ((masks[i]&~sensor->valid) ||
+		    ((masks[i]&1) && gts4l_tm_legacy_code(warm[i],&raw)) ||
+		    ((masks[i]&2) && gts4l_tm_legacy_code(cool[i],&raw)) ||
+		    (masks[i]==3 && cool[i]>=warm[i]))
+			return -EINVAL;
+		slots |= BIT(i);
+	}
+	/* Conservative stop/restore/reconfigure, not live threshold writes.
+	 * On failure, stop monitoring and latch the fault rather than claiming
+	 * that old requests remain armed. Existing windows may be interrupted. */
+	tm->legacy_owner=true;
+	rc=gts4l_tm_restore(tm);
+	if (!rc && slots)
+		rc=gts4l_tm_arm(tm,slots,cool,warm,masks);
+	if (rc)
+		gts4l_tm_fault(tm);
+	if (!slots && !rc)
+		tm->legacy_owner=false;
+	return rc;
+}
+static ssize_t legacy_trip_show(struct device *dev,
+	struct device_attribute *attr, char *buf)
+{
+	struct thermal_zone_device *tz=container_of(dev,struct thermal_zone_device,device);
+	struct gts4l_tm_sensor *sensor=tz->devdata;
+	struct gts4l_tm *tm=sensor->tm;
+	unsigned int trip;
+	ssize_t rc;
+
+	if (sscanf(attr->attr.name,"trip_point_%u_",&trip)!=1 || trip>1)
+		return -EINVAL;
+	if (strstr(attr->attr.name,"_type"))
+		return scnprintf(buf,PAGE_SIZE,"%s\n",
+				trip ? "configurable_low" : "configurable_hi");
+	mutex_lock(&tm->lock);
+	rc=(sensor->valid & BIT(trip)) ?
+		scnprintf(buf,PAGE_SIZE,"%d\n",sensor->trip[trip]) : -ENODATA;
+	mutex_unlock(&tm->lock);
+	return rc;
+}
+static ssize_t legacy_trip_store(struct device *dev,
+	struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct thermal_zone_device *tz=container_of(dev,struct thermal_zone_device,device);
+	struct gts4l_tm_sensor *sensor=tz->devdata;
+	struct gts4l_tm *tm=sensor->tm;
+	unsigned int trip,raw,old_valid,old_requested;
+	int c=0,old_temp,rc=0;
+	bool type,enable=false;
+
+	if (sscanf(attr->attr.name,"trip_point_%u_",&trip)!=1 || trip>1)
+		return -EINVAL;
+	type=!!strstr(attr->attr.name,"_type");
+	if (type) {
+		if (sysfs_streq(buf,"enabled"))
+			enable=true;
+		else if (!sysfs_streq(buf,"disabled"))
+			return -EINVAL;
+	} else if (kstrtoint(buf,10,&c) || gts4l_tm_legacy_code(c,&raw)) {
+		return -EINVAL;
+	}
+	mutex_lock(&tm->lock);
+	if (!threshold_trial) {
+		rc=-EOPNOTSUPP;
+		goto out;
+	}
+	if (tm->fault || tm->stopping || (tm->saved && !tm->legacy_owner)) {
+		rc=-EBUSY;
+		goto out;
+	}
+	old_temp=sensor->trip[trip];
+	old_valid=sensor->valid;
+	old_requested=sensor->requested;
+	if (type) {
+		if (enable && !(sensor->valid & BIT(trip))) {
+			rc=-ENODATA;
+			goto out;
+		}
+		if (enable)
+			sensor->requested |= BIT(trip);
+		else
+			sensor->requested &= ~BIT(trip);
+	} else {
+		sensor->trip[trip]=c;
+		sensor->valid |= BIT(trip);
+	}
+	if (sensor->requested==3 && sensor->trip[1]>=sensor->trip[0]) {
+		sensor->trip[trip]=old_temp;
+		sensor->valid=old_valid;
+		sensor->requested=old_requested;
+		rc=-EINVAL;
+		goto out;
+	}
+	if (sensor->mode && (type || (sensor->requested & BIT(trip)))) {
+		rc=gts4l_tm_legacy_apply(tm);
+		if (rc && !tm->fault) {
+			sensor->trip[trip]=old_temp;
+			sensor->valid=old_valid;
+			sensor->requested=old_requested;
+		}
+	}
+out:
+	mutex_unlock(&tm->lock);
+	return rc ? rc : count;
+}
+static ssize_t legacy_mode_show(struct device *dev,
+	struct device_attribute *attr, char *buf)
+{
+	struct thermal_zone_device *tz=container_of(dev,struct thermal_zone_device,device);
+	struct gts4l_tm_sensor *sensor=tz->devdata;
+	ssize_t n;
+
+	mutex_lock(&sensor->tm->lock);
+	n=scnprintf(buf,PAGE_SIZE,"%s\n",sensor->mode?"enabled":"disabled");
+	mutex_unlock(&sensor->tm->lock);
+	return n;
+}
+static ssize_t legacy_mode_store(struct device *dev,
+	struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct thermal_zone_device *tz=container_of(dev,struct thermal_zone_device,device);
+	struct gts4l_tm_sensor *sensor=tz->devdata;
+	struct gts4l_tm *tm=sensor->tm;
+	bool mode,old_mode;
+	int rc;
+
+	if (sysfs_streq(buf,"enabled"))
+		mode=true;
+	else if (sysfs_streq(buf,"disabled"))
+		mode=false;
+	else
+		return -EINVAL;
+	mutex_lock(&tm->lock);
+	old_mode=sensor->mode;
+	sensor->mode=mode;
+	rc=gts4l_tm_legacy_apply(tm);
+	if (rc)
+		sensor->mode=old_mode;
+	mutex_unlock(&tm->lock);
+	return rc ? rc : count;
+}
+static DEVICE_ATTR(trip_point_0_type,0644,legacy_trip_show,legacy_trip_store);
+static DEVICE_ATTR(trip_point_1_type,0644,legacy_trip_show,legacy_trip_store);
+static DEVICE_ATTR(trip_point_0_temp,0644,legacy_trip_show,legacy_trip_store);
+static DEVICE_ATTR(trip_point_1_temp,0644,legacy_trip_show,legacy_trip_store);
+static DEVICE_ATTR(mode,0644,legacy_mode_show,legacy_mode_store);
+static struct attribute *gts4l_tm_legacy_attrs[]={
+	&dev_attr_trip_point_0_type.attr, &dev_attr_trip_point_1_type.attr,
+	&dev_attr_trip_point_0_temp.attr, &dev_attr_trip_point_1_temp.attr,
+	&dev_attr_mode.attr,NULL
+};
+static const struct attribute_group gts4l_tm_legacy_group={
+	.attrs=gts4l_tm_legacy_attrs,
+};''')
+# Publish groups only after all native zones are present. Roll back groups
+# before unregistering zones; remove user access before freeing IRQ.
+edit("int i, rc;\n\tu32 base;","int i, rc, groups=0;\n\tu32 base;")
+edit("tm->sensor[i].adc = devm_iio_channel_get(dev, names[i]);","tm->sensor[i].tm=tm;\n\t\ttm->sensor[i].slot=i+1;\n\t\ttm->sensor[i].adc = devm_iio_channel_get(dev, names[i]);")
+edit("\tdev_info(dev, \"ADC-TM measurement; explicit multi-slot trial=%u\\n\",",r'''	if (threshold_trial) {
+		for (groups=0;groups<ARRAY_SIZE(names);groups++) {
+			rc=sysfs_create_group(&tm->sensor[groups].zone->device.kobj,
+					      &gts4l_tm_legacy_group);
+			if (rc)
+				goto remove_groups;
+		}
+	}
+	dev_info(dev, "ADC-TM measurement; explicit multi-slot trial=%u\n",''')
+edit("remove_window:\n\tdevice_remove_file(dev, &dev_attr_threshold_window);",r'''remove_groups:
+	while (groups--)
+		sysfs_remove_group(&tm->sensor[groups].zone->device.kobj,
+				   &gts4l_tm_legacy_group);
+	device_remove_file(dev,&dev_attr_threshold_control);
+remove_window:
+	device_remove_file(dev, &dev_attr_threshold_window);''')
+edit("\tdevice_remove_file(&pdev->dev, &dev_attr_threshold_control);",r'''	if (threshold_trial)
+		for (i=0;i<ARRAY_SIZE(tm->sensor);i++)
+			sysfs_remove_group(&tm->sensor[i].zone->device.kobj,
+					   &gts4l_tm_legacy_group);
+	device_remove_file(&pdev->dev, &dev_attr_threshold_control);''')
+p.write_text(s)
+(dest/"m14d3b2b3b2-abi-test.c").write_text(r'''#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "gts4l-adc-tm-policy.h"
+int main(void)
+{
+	unsigned int raw,slot,mask,i;
+	int c;
+	unsigned char old[8],next[8];
+	memset(old,0xa5,8);
+	for(c=-40;c<=125;c++) {
+		assert(!gts4l_tm_legacy_code(c,&raw));
+		for(slot=1;slot<=3;slot++) {
+			assert(!gts4l_tm_legacy_block(slot,0,c,1,old,next));
+			assert((unsigned int)(next[1]|next[2]<<8)==raw);
+			assert(next[3]==old[3] && next[4]==old[4]);
+			assert(next[7]==((old[7]&0x7c)|0x81));
+			assert(!gts4l_tm_legacy_block(slot,c,0,2,old,next));
+			assert((unsigned int)(next[3]|next[4]<<8)==raw);
+			assert(next[1]==old[1] && next[2]==old[2]);
+			assert(next[7]==((old[7]&0x7c)|0x82));
+		}
+	}
+	assert(gts4l_tm_legacy_code(-41,&raw));
+	assert(gts4l_tm_legacy_code(126,&raw));
+	for(slot=0;slot<8;slot++)
+		for(mask=0;mask<8;mask++) {
+			memset(next,0x5a,8);
+			if(slot<1 || slot>3 || mask<1 || mask>3) {
+				assert(gts4l_tm_legacy_block(slot,0,50,mask,old,next));
+				for(i=0;i<8;i++) assert(next[i]==0x5a);
+			} else {
+				assert(!gts4l_tm_legacy_block(slot,0,50,mask,old,next));
+				assert((next[7]&0x83)==(0x80|mask));
+			}
+		}
+	assert(gts4l_tm_legacy_block(1,50,0,3,old,next));
+	assert(gts4l_tm_legacy_block(1,50,50,3,old,next));
+	puts("M14d3b2b3b2 legacy Celsius and independent comparator encoding passed");
+	return 0;
+}
+''')
+print("M14d3b2b3b2 driver-local legacy trip and mode files generated")
+PY
+cc -O2 -Wall -Wextra -Werror -I"$donor/drivers/thermal" "$dest/m14d3b2b3b2-abi-test.c" -o "$dest/m14d3b2b3b2-abi-test"
+"$dest/m14d3b2b3b2-abi-test" | tee "$dest/m14d3b2b3b2-abi-test.log"
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
 config SEC_GTS4LWIFI_PROJECT
@@ -5763,7 +6112,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14d3b2b3b1"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14d3b2b3b2"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -7069,6 +7418,9 @@ EOF
 cat > "$dest/M14D3B2B3B1-BOOT-GATE.txt" <<'EOF'
 NOT FLASHABLE. Explicit threshold_control accepts slot/warm-or-cool/enable-or-disable for already measuring slots in an opt-in active transaction. Only selected EN byte is written; no bank restart or live interrupt-status read. Reenable requires a fresh raw IIO sample strictly on the safe side of the configured comparator. This sample does not guarantee status deassertion or absence of subsequent crossings; latched IRQ semantics remain unverified. Opposite comparator and other slots preserved. A fully stopped slot cannot be restarted independently yet. Final comparator disable restores original transaction; write failures attempt rollback and latch fault. No changes to shared thermal core or legacy writable trip ABI, no new limits or unit conversions. Legacy ABI inventory emitted. Previous suspend restriction, firmware arbitration, regulator, ICNSS, hardware validation and boot blockers remain.
 EOF
+cat > "$dest/M14D3B2B3B2-BOOT-GATE.txt" <<'EOF'
+NOT FLASHABLE. Opt-in driver-local legacy trip_point_0/1_type, trip_point_0/1_temp and mode sysfs attributes on ADC-TM thermal zones only, no shared thermal core modifications. Legacy trip values whole Celsius; native temp stays millidegrees, so complete legacy units ABI is not restored. No default trips; enable only explicitly configured comparators and stage requests while mode disabled. Uses conservative stop/restore/rebuild for live changes, may interrupt other windows and lose pending events; failed rebuild latches fault, clears requests and forbids rearm. No live status writes, independent single-sided threshold encoding preserves disabled threshold bytes. Legacy and diagnostic bank requests excluded from concurrent ownership. No native core-managed trips, full vendor HAL compatibility, hardware failure injection, status semantics, wake/suspend support, firmware arbitration, optional supply votes or ICNSS integration. Prior blockers remain. Do not boot.
+EOF
 # Refresh source manifest to include the actual activated DTS files.
 git add -A
 git diff --cached --stat > "$dest/source-diff-stat.txt"
@@ -7126,6 +7478,8 @@ grep -Eq '[[:space:]]gts4l_tm_suspend$' "$dest/m7-linked-symbols.txt"
 printf 'M14d3b2b3a multi-slot ADC-TM trial linked\n'
 grep -Eq '[[:space:]]threshold_control_store$' "$dest/m7-linked-symbols.txt"
 printf 'M14d3b2b3b1 live comparator control linked\n'
+for sym in legacy_trip_show legacy_trip_store legacy_mode_show legacy_mode_store; do grep -Eq "[[:space:]]${sym}$" "$dest/m7-linked-symbols.txt"; done
+printf 'M14d3b2b3b2 legacy trip sysfs trial linked\n'
 test -s "$out/drivers/thermal/gts4l-adc-tm-measure.o"
 for sym in gts4l_tm_probe gts4l_tm_temp; do grep -Eq "[[:space:]]${sym}$" "$dest/m7-linked-symbols.txt"; done
 printf 'M14d3b1 native ADC-TM measurement driver linked\n'
@@ -7217,5 +7571,5 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M14d3b2b3b1.
+# No AK3 installer or boot image is produced at M14d3b2b3b2.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
