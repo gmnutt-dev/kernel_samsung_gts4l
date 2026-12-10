@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M16a\nstatus=Raw boot payload verification and original boot inspection tooling, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M16b1\nstatus=Offline boot body reconstruction and device-specific validation, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -6249,7 +6249,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m16a"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m16b1"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -8188,5 +8188,187 @@ cat > "$dest/M16A-BOOT-PREFLIGHT.txt" <<'EOF'
 NOT FLASHABLE. The complete gzip kernel and all three translated Wi-Fi DTBs are byte-verified. This is not a boot.img and must not be sent to Odin or flashed to boot.
 Before packaging: acquire the exact currently working SM-T830 boot partition image and independent verified restore path. Inspect header version, page size, ramdisk, DTB placement, original AVB/footer metadata and partition capacity. Do not reuse the older AK3 kernel-only recipe or retain an incompatible 4.4 DTB. No assumption of AVB bypass, no change to verified boot, no partition writes. Retain known-good recovery and boot backup off-device. Source/build validation does not establish runtime thermal protection or hardware correctness; unresolved driver, Android and power issues remain.
 EOF
-# No AK3 installer or boot image is produced at M16a.
+# M16b1: offline, device-specific boot body reconstruction. Never emit a
+# flashable image or copy the original AVB footer onto modified contents.
+cat > "$dest/m16b-prepare-boot.py" <<'PY'
+#!/usr/bin/env python3
+"""Inspect or reconstruct an unsealed v0 boot body. Never flash its output."""
+import argparse,hashlib,json,struct,zlib
+from pathlib import Path
+
+EXPECTED_BACKUP="6f905633029d8887c6bfc7afc3046378558be2c4e48a4539b148c5a3376fa5b7"
+EXPECTED_SIZE=67108864
+PAGE=4096
+def sha(b):
+    return hashlib.sha256(b).hexdigest()
+def align(n):
+    return (n+PAGE-1)//PAGE*PAGE
+def check(ok,msg):
+    if not ok:
+        raise ValueError(msg)
+def dtbs(payload):
+    dec=zlib.decompressobj(16+zlib.MAX_WBITS)
+    image=dec.decompress(payload)+dec.flush()
+    check(dec.eof and not dec.unconsumed_tail,"Incomplete gzip kernel")
+    check(len(image)>=64 and image[56:60]==b"ARM\x64","Missing ARM64 image header")
+    tail=dec.unused_data
+    pos=len(payload)-len(tail)
+    rows=[]
+    while tail:
+        check(len(tail)>=40 and tail[:4]==b"\xd0\x0d\xfe\xed","Unexpected appended data")
+        size,off,stroff,_,ver,_,_,strsize,structsize=struct.unpack_from(">9I",tail,4)
+        check(40<=size<=len(tail) and ver>=17 and off+structsize<=size and stroff+strsize<=size,"Malformed FDT bounds")
+        b=tail[:size]
+        cursor=off
+        end=off+structsize
+        depth=0
+        props={}
+        while cursor+4<=end:
+            tok=struct.unpack_from(">I",b,cursor)[0];cursor+=4
+            if tok==1:
+                n=b.index(0,cursor,end)
+                cursor=(n+4)&~3
+                depth+=1
+            elif tok==2:
+                depth-=1
+                check(depth>=0,"FDT node underflow")
+            elif tok==3:
+                check(cursor+8<=end,"Truncated FDT property")
+                length,nameoff=struct.unpack_from(">II",b,cursor);cursor+=8
+                check(nameoff<strsize and cursor+length<=end,"FDT property outside bounds")
+                n=b.index(0,stroff+nameoff,stroff+strsize)
+                name=b[stroff+nameoff:n].decode("ascii")
+                if depth==1:
+                    props[name]=b[cursor:cursor+length]
+                cursor=(cursor+length+3)&~3
+            elif tok==4:
+                continue
+            elif tok==9:
+                check(depth==0,"FDT root not closed")
+                break
+            else:
+                raise ValueError("Unknown FDT token")
+        else:
+            raise ValueError("Missing FDT end")
+        def cells(name):
+            value=props.get(name,b"")
+            check(len(value)%4==0,"Malformed "+name)
+            return [hex(x) for x in struct.unpack(">%dI"%(len(value)//4),value)]
+        rows.append({"offset":pos,"size":size,"sha256":sha(b),
+            "model":props.get("model",b"").rstrip(b"\0").decode(errors="replace"),
+            "compatible":props.get("compatible",b"").rstrip(b"\0").decode(errors="replace").split("\0"),
+            "msm_id":cells("qcom,msm-id"),"board_id":cells("qcom,board-id"),
+            "pmic_id":cells("qcom,pmic-id")})
+        tail=tail[size:]
+        pos+=size
+    return rows
+def legacy_id(kernel,ramdisk,second=b""):
+    h=hashlib.sha1()
+    for section in (kernel,ramdisk,second):
+        h.update(section)
+        h.update(struct.pack("<I",len(section)))
+    return h.digest()+bytes(12)
+def prepare(original,payload):
+    check(len(original)==EXPECTED_SIZE and sha(original)==EXPECTED_BACKUP,
+          "Original backup does not match the verified SM-T830 partition")
+    check(original[:8]==b"ANDROID!","Wrong boot magic")
+    ks,ka,rs,ra,ss,sa,tags,page,version,osv=struct.unpack_from("<10I",original,8)
+    check((ka,ra,ss,sa,tags,page,version,osv)==(0x8000,0x1000000,0,0,0x100,PAGE,0,0x220001ab),
+          "Unexpected boot header metadata")
+    check((ks,rs)==(17263216,2966682),"Unexpected original section lengths")
+    kernel=original[PAGE:PAGE+ks]
+    ro=PAGE+align(ks)
+    ramdisk=original[ro:ro+rs]
+    check(sha(kernel)=="ce73623f51c49351bb7195a2e0c86d81b597bbb3704b3a6ef2fce2ff5442ac62","Original kernel mismatch")
+    check(sha(ramdisk)=="f7097f67119f3055922fedb952cf266601ac5a23a9feb2e1ed627ed2a7a4e450","Original ramdisk mismatch")
+    end=ro+align(rs)
+    check(original[-64:-60]==b"AVBf","Original AVB footer missing")
+    major,minor,origsize,vboff,vbsz=struct.unpack_from(">IIQQQ",original,len(original)-60)
+    check((major,minor,origsize,vboff,vbsz)==(1,0,end,end,704),"Unexpected AVB layout")
+    check(original[vboff:vboff+4]==b"AVB0","Missing vbmeta header")
+    algorithm=struct.unpack_from(">I",original,vboff+28)[0]
+    olddt=dtbs(kernel)
+    newdt=dtbs(payload)
+    check(len(olddt)==6 and len(newdt)==3,"Unexpected DTB counts")
+    check(all(x["msm_id"] and x["board_id"] for x in newdt),"Candidate DTB missing board identifiers")
+    # Do not alter unknown boot metadata. Verify the existing mkbootimg ID
+    # convention before constructing a new header.
+    oldid=original[576:608]
+    expected=legacy_id(kernel,ramdisk)
+    id_matches=oldid==expected
+    # Some boot image producers leave the ID zero. Preserve no assumptions:
+    # such an image requires review rather than automatic reconstruction.
+    report={"original_sha256":sha(original),"original_payload_bytes":end,
+        "candidate_kernel_sha256":sha(payload),"candidate_kernel_bytes":len(payload),
+        "candidate_body_bytes":PAGE+align(len(payload))+align(len(ramdisk)),
+        "ramdisk_sha256":sha(ramdisk),"header_id_sha1_verified":id_matches,
+        "avb_algorithm_type":algorithm,"original_vbmeta_size":vbsz,
+        "original_dtbs":olddt,"candidate_dtbs":newdt,
+        "warning":"Unsealed body only. No AVB footer, no signing, no flash. DTB selection and recovery remain unverified."}
+    check(report["candidate_body_bytes"]<EXPECTED_SIZE-65536,"Candidate exceeds conservative size bound")
+    return report,ramdisk,id_matches
+def body(original,payload,ramdisk):
+    header=bytearray(original[:PAGE])
+    struct.pack_into("<I",header,8,len(payload))
+    header[576:608]=legacy_id(payload,ramdisk)
+    # Zero only new alignment padding. Preserve original ramdisk bytes.
+    result=bytes(header)+payload+bytes(align(len(payload))-len(payload))+ramdisk+bytes(align(len(ramdisk))-len(ramdisk))
+    check(len(result)==PAGE+align(len(payload))+align(len(ramdisk)),"Reconstruction length error")
+    check(result[PAGE:PAGE+len(payload)]==payload,"Reconstructed kernel mismatch")
+    ro=PAGE+align(len(payload))
+    check(result[ro:ro+len(ramdisk)]==ramdisk,"Reconstructed ramdisk mismatch")
+    check(result[:8]==b"ANDROID!" and result[576:608]==legacy_id(payload,ramdisk),"Reconstructed header mismatch")
+    return result
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("original",type=Path)
+    p.add_argument("payload",type=Path)
+    p.add_argument("--prepare-body",action="store_true",help="explicitly write an UNSEALED, NOT-FLASHABLE body for offline inspection")
+    args=p.parse_args()
+    original=args.original.read_bytes()
+    payload=args.payload.read_bytes()
+    # Match the payload against the build artifact's checksum manifest.
+    manifest=args.payload.parent/"SHA256SUMS"
+    expected=[line.split()[0] for line in manifest.read_text().splitlines()
+              if len(line.split())==2 and line.split()[1].lstrip("*")==args.payload.name]
+    check(len(expected)==1 and sha(payload)==expected[0],"Candidate checksum mismatch")
+    report,ramdisk,id_matches=prepare(original,payload)
+    print(json.dumps(report,indent=2))
+    if args.prepare_body:
+        check(id_matches,"Original boot ID convention not verified; refusing reconstruction")
+        result=body(original,payload,ramdisk)
+        output=Path("M16b-UNSEALED-NOT-FLASHABLE.bin")
+        with output.open("xb") as f:
+            f.write(result)
+        print("Offline body:",output,"SHA256:",sha(result))
+if __name__=="__main__":
+    try:
+        main()
+    except (OSError,ValueError,struct.error,zlib.error) as exc:
+        raise SystemExit(str(exc))
+PY
+python3 - "$dest" <<'PY'
+from pathlib import Path
+import gzip,hashlib,runpy,struct,sys
+d=Path(sys.argv[1])
+m=runpy.run_path(str(d/"m16b-prepare-boot.py"))
+payload=(d/"Image.gz-dtb").read_bytes()
+assert len(m["dtbs"](payload))==3
+# Header ID and page-layout reconstruction tests, without device bytes.
+h=bytearray(4096)
+h[:8]=b"ANDROID!"
+r=b"unchanged ramdisk"
+for k in (b"x",b"x"*4096,b"x"*4097,payload):
+    b=m["body"](h,k,r)
+    assert len(b)%4096==0
+    assert struct.unpack_from("<I",b,8)[0]==len(k)
+    expected=hashlib.sha1(k+struct.pack("<I",len(k))+r+struct.pack("<I",len(r))+bytes(4)).digest()+bytes(12)
+    assert b[576:608]==expected
+    assert b[4096+m["align"](len(k)):][:len(r)]==r
+print("M16b1 offline body layout, SHA1 boot ID and 3 candidate DTB parser tests passed")
+PY
+cat > "$dest/M16B1-BOOT-GATE.txt" <<'EOF'
+NOT FLASHABLE. Device-specific offline tool validates the verified 64 MiB boot backup, original v0 header, kernel/ramdisk hashes, AVB footer bounds and candidate checksum. Prints original and candidate DTB identity cells plus AVB algorithm type. Optional explicit reconstruction writes only an unsealed body with verified legacy SHA1 boot ID convention. No footer reuse, AVB signing, vbmeta alteration, boot partition writes or installer. Actual original backup not available to CI; device-specific validation must run on host. Confirm live board IDs, original AVB metadata, independently usable recovery path and hardware safety before creating a flashable test image.
+EOF
+# No AK3 installer or flashable boot image is produced at M16b1.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
