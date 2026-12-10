@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M13c.1\nstatus=HDMI integration build diagnostic correction trial, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M13c.2\nstatus=SPM regulator init export correction and section mismatch gate, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -1901,6 +1901,27 @@ assert s.count(a)==1,(p,a)
 p.write_text(s.replace(a,""))
 print("M13c.1 guarded optional Kbuild DTB scan; full modpost section diagnostics enabled")
 PY
+# M13c.2: SPM registration is deliberately init-only. The regulator
+# is bool (not tristate); built-in callers do not need an exported symbol.
+# Keep the original arch_initcall, function and header annotations intact.
+python3 - "$donor" "$dest" <<'PY'
+from pathlib import Path
+import sys,re,subprocess
+root,dest=map(Path,sys.argv[1:])
+p=root/"drivers/regulator/spm-regulator.c"
+s=p.read_text()
+assert re.search(r"config REGULATOR_SPM\n\s+bool\b",(root/"drivers/regulator/Kconfig").read_text())
+assert s.count("int __init spm_regulator_init(void)")==1
+assert s.count("arch_initcall(spm_regulator_init);")==1
+assert "int __init spm_regulator_init(void);" in (root/"include/linux/regulator/spm-regulator.h").read_text()
+a="EXPORT_SYMBOL(spm_regulator_init);\n"
+assert s.count(a)==1
+p.write_text(s.replace(a,""))
+# Record callers from the actual prepared source (including untracked ports).
+r=subprocess.run(["git","grep","--untracked","-n","-w","spm_regulator_init","--","*.c","*.h"],cwd=root,text=True,stdout=subprocess.PIPE,check=True)
+(dest/"m13c2-spm-init-references.txt").write_text(r.stdout)
+print("M13c.2 removed init-only SPM symbol export; original arch_initcall retained")
+PY
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
 config SEC_GTS4LWIFI_PROJECT
@@ -2034,7 +2055,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m13c1"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m13c2"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -2814,6 +2835,9 @@ EOF
 cat > "$dest/M13C1-BOOT-GATE.txt" <<'EOF'
 NOT FLASHABLE. M13c compiled successfully but emitted a missing Kbuild DTB output directory error, legacy extract-ikconfig broken pipe and one modpost section mismatch summary. M13c.1 guards the optional Kbuild scan, independently validates the compressed embedded config and enables full modpost diagnostics without enabling CONFIG_DEBUG_SECTION_MISMATCH or changing compiler inlining. Section mismatch is not suppressed or assumed harmless; inspect m13c1-section-mismatches.txt before subsequent integration. No HDMI, DP, GPU, or power-driver changes.
 EOF
+cat > "$dest/M13C2-BOOT-GATE.txt" <<'EOF'
+NOT FLASHABLE. M13c.1 eliminated both build tooling errors and exposed the sole modpost mismatch: spm_regulator_init is __init but exported. M13c.2 removes the unnecessary export, retains built-in arch_initcall and original initialization ordering, inventories source references and requires zero section mismatch diagnostics plus absence of the export in linked symbols. Existing unrelated compiler warnings and physical hardware validation remain open.
+EOF
 # Refresh source manifest to include the actual activated DTS files.
 git add -A
 git diff --cached --stat > "$dest/source-diff-stat.txt"
@@ -2852,9 +2876,23 @@ PY
     done < "$dest/unresolved-symbols.txt" > "$dest/symbol-source-matches.txt"
     exit "$build_rc"
 fi
+# A successful link alone is insufficient if modpost finds an init-section
+# lifetime violation. Retain detailed diagnostics and stop before publishing
+# a new kernel image as a passed migration baseline.
+if grep -Ei 'section mismatch|section mismatches' "$dest/compile.log"; then
+    printf 'M13c.2 section mismatch gate FAILED\n' >&2
+    exit 1
+fi
+printf 'M13c.2 section mismatch gate PASSED\n'
 # Validate the independently rebuilt binary and its embedded config.
 "${CROSS_COMPILE}readelf" -h "$out/vmlinux" > "$dest/m7-elf-header.txt"
 "${CROSS_COMPILE}nm" --defined-only "$out/vmlinux" > "$dest/m7-linked-symbols.txt"
+grep -Eq '[[:space:]]spm_regulator_init$' "$dest/m7-linked-symbols.txt"
+if grep -Eq '[[:space:]]__ksymtab_spm_regulator_init$' "$dest/m7-linked-symbols.txt"; then
+    printf 'M13c.2 SPM init export still present\n' >&2
+    exit 1
+fi
+printf 'M13c.2 SPM init function retained; exported symbol absent\n'
 cp "$out/System.map" "$dest/System.map"
 # Extract the embedded gzip stream directly, with CRC/EOF and both
 # kernel magic markers verified. The old tail|zcat script emitted EPIPE
@@ -2906,5 +2944,5 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M13c.1.
+# No AK3 installer or boot image is produced at M13c.2.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
