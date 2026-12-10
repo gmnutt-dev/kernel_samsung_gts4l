@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M14d3b1\nstatus=ADC-TM thermal measurement and original hardware protocol audit, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M14d3b2a\nstatus=ADC-TM threshold encoding and bank configuration observation trial, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -4443,6 +4443,204 @@ print("M14d3b1 original ADC-TM register protocol and 34-point thermistor table a
 PY
 cc -Wall -Wextra -Werror -I"$donor/drivers/thermal" "$dest/m14d3b1-adc-tm-test.c" -o "$dest/m14d3b1-adc-tm-test"
 "$dest/m14d3b1-adc-tm-test" | tee "$dest/m14d3b1-adc-tm-test.log"
+# M14d3b2a: original reverse conversion, slot encoding and interrupt
+# decision helpers. Observe configuration without touching status registers
+# (read/clear semantics need validation) or issuing any hardware writes.
+python3 - "$donor" "$samsung" "$dest" <<'PY'
+from pathlib import Path
+import sys,re
+root,old,dest=map(Path,sys.argv[1:])
+legacy=(old/"drivers/thermal/qpnp-adc-tm.c").read_text()
+common=(old/"drivers/hwmon/qpnp-adc-common.c").read_text()
+for needle in ("QPNP_BTM_Mn_CTL(i), &adc_tm_ctl","adc_tm_ctl &= QPNP_BTM_Mn_MEAS_EN;","status_low = adc_tm_ctl & QPNP_BTM_Mn_LOW_THR_INT_EN;","QPNP_BTM_Mn_EN(i), &ctl, 1","status_low & 0x1"):
+    # Whitespace in the original macro call is not significant.
+    assert re.sub(r"\s+","",needle) in re.sub(r"\s+","",legacy),needle
+assert "param->low_thr_voltage *= QPNP_VADC_HC_VREF_CODE;" in common
+assert "do_div(param->low_thr_voltage, QPNP_VADC_HC_VDD_REFERENCE_MV);" in common
+thermal=root/"drivers/thermal"
+p=thermal/"gts4l-adc-tm-policy.h"
+s=p.read_text()
+assert s.count("#endif\n")==1
+s=s.replace("#endif\n",r'''/* Native thermal inputs use mC; legacy reverse scaling accepts whole C.
+ * Reject fractional-degree and out-of-table requests rather than guessing. */
+static inline int gts4l_tm_mc_to_raw(int mc, unsigned int *raw)
+{
+	int c, i, mv;
+
+	if (mc < -40000 || mc > 125000 || mc % 1000)
+		return -1;
+	c = mc / 1000;
+	for (i = 1; i < GTS4L_TM_POINTS; i++) {
+		const struct gts4l_tm_point *a = &gts4l_tm_table[i-1];
+		const struct gts4l_tm_point *b = &gts4l_tm_table[i];
+
+		if (c <= b->c) {
+			mv = a->mv + (b->mv-a->mv)*(c-a->c)/(b->c-a->c);
+			*raw = (unsigned int)(mv * 16384 / 1875);
+			return 0;
+		}
+	}
+	return -1;
+}
+#define GTS4L_TM_MEAS 0x80U
+#define GTS4L_TM_HIGH 0x02U
+#define GTS4L_TM_LOW  0x01U
+/* NTC: warmer temperature means lower ADC code. */
+static inline int gts4l_tm_pair(int cool_mc, int warm_mc,
+	unsigned int *low, unsigned int *high)
+{
+	unsigned int l,h;
+
+	if (cool_mc >= warm_mc ||
+	    gts4l_tm_mc_to_raw(warm_mc,&l) ||
+	    gts4l_tm_mc_to_raw(cool_mc,&h) || l >= h)
+		return -1;
+	*low=l;
+	*high=h;
+	return 0;
+}
+/* Build one audited thermal slot block without touching slot 0 (VPH).
+ * The original thermal timer selects timer2 with interval code zero.
+ * The original calibration selector is ratiometric, settling index 2.
+ * Do not treat the enable bits as part of the calibration register. */
+static inline int gts4l_tm_slot(unsigned int slot, int cool_mc, int warm_mc,
+	unsigned char *block)
+{
+	static const unsigned char channels[] = {0x4d,0x51,0x4c};
+	unsigned int low,high;
+
+	if (slot < 1 || slot > 3 || gts4l_tm_pair(cool_mc,warm_mc,&low,&high))
+		return -1;
+	block[0]=channels[slot-1];
+	block[1]=low & 0xff;
+	block[2]=low >> 8;
+	block[3]=high & 0xff;
+	block[4]=high >> 8;
+	block[5]=1;
+	block[6]=0x12;
+	block[7]=GTS4L_TM_MEAS|GTS4L_TM_LOW|GTS4L_TM_HIGH;
+	return 0;
+}
+static inline unsigned int gts4l_tm_pending(unsigned int slot,
+	unsigned int low_status, unsigned int high_status, unsigned int en)
+{
+	unsigned int hit=0;
+
+	if (slot > 7 || !(en & GTS4L_TM_MEAS))
+		return 0;
+	if ((low_status & (1U<<slot)) && (en & GTS4L_TM_LOW))
+		hit |= GTS4L_TM_LOW;
+	if ((high_status & (1U<<slot)) && (en & GTS4L_TM_HIGH))
+		hit |= GTS4L_TM_HIGH;
+	return hit;
+}
+static inline int gts4l_tm_active(unsigned int en)
+{
+	return !!((en & GTS4L_TM_MEAS) &&
+		(en & (GTS4L_TM_HIGH|GTS4L_TM_LOW)));
+}
+#endif
+''')
+p.write_text(s)
+p=thermal/"gts4l-adc-tm-measure.c"
+s=p.read_text()
+def edit(a,b):
+    global s
+    assert s.count(a)==1,(a,s.count(a))
+    s=s.replace(a,b)
+edit("#include <linux/platform_device.h>","#include <linux/platform_device.h>\n#include <linux/regmap.h>")
+edit("struct gts4l_tm {\n\tstruct gts4l_tm_sensor sensor[3];","struct gts4l_tm {\n\tstruct regmap *map;\n\tu32 base;\n\tstruct gts4l_tm_sensor sensor[3];")
+a="static int gts4l_tm_probe("
+edit(a,r'''/* Configuration only. Avoid interrupt status and data registers until
+ * their side effects are verified. This is not a coherent live snapshot
+ * if firmware is modifying the same peripheral. */
+static ssize_t bank_configuration_show(struct device *dev,
+	struct device_attribute *attr, char *buf)
+{
+	struct gts4l_tm *tm = dev_get_drvdata(dev);
+	unsigned int bank, request, timer, i, j;
+	unsigned int data[8];
+	ssize_t n = 0;
+	int rc;
+
+	rc = regmap_read(tm->map, tm->base+0x46, &bank);
+	if (rc)
+		return rc;
+	rc = regmap_read(tm->map, tm->base+0x47, &request);
+	if (rc)
+		return rc;
+	rc = regmap_read(tm->map, tm->base+0x51, &timer);
+	if (rc)
+		return rc;
+	n += scnprintf(buf+n, PAGE_SIZE-n,
+		       "bank=%02x request=%02x timer=%02x\n",bank,request,timer);
+	for (i=0;i<8;i++) {
+		for (j=0;j<8;j++) {
+			rc = regmap_read(tm->map,tm->base+0x60+i*8+j,&data[j]);
+			if (rc)
+				return rc;
+		}
+		n += scnprintf(buf+n,PAGE_SIZE-n,
+			"slot=%u channel=%02x low=%04x high=%04x timer=%02x ctl=%02x en=%02x active=%u\n",
+			i,data[0],data[1]|(data[2]<<8),data[3]|(data[4]<<8),
+			data[5],data[6],data[7],gts4l_tm_active(data[7]));
+	}
+	return n;
+}
+static DEVICE_ATTR_RO(bank_configuration);
+
+'''+a)
+edit("\tif (!tm)\n\t\treturn -ENOMEM;\n\t/* Resolve all three channels","\tif (!tm)\n\t\treturn -ENOMEM;\n\ttm->base = base;\n\ttm->map = dev_get_regmap(dev->parent, NULL);\n\tif (!tm->map)\n\t\treturn -EPROBE_DEFER;\n\t/* Resolve all three channels")
+edit("\tplatform_set_drvdata(pdev, tm);\n\tdev_info(dev, \"ADC-TM thermal measurements only; hardware trips not configured\\n\");","\tplatform_set_drvdata(pdev, tm);\n\trc = device_create_file(dev, &dev_attr_bank_configuration);\n\tif (rc)\n\t\tgoto unregister;\n\tdev_info(dev, \"ADC-TM measurement and read-only bank configuration; no hardware trips configured\\n\");")
+edit("\tfor (i = 0; i < ARRAY_SIZE(tm->sensor); i++)\n\t\tthermal_zone_device_unregister", "\tdevice_remove_file(&pdev->dev, &dev_attr_bank_configuration);\n\tfor (i = 0; i < ARRAY_SIZE(tm->sensor); i++)\n\t\tthermal_zone_device_unregister")
+p.write_text(s)
+(dest/"m14d3b2a-threshold-test.c").write_text(r'''#include <assert.h>
+#include <stdio.h>
+#include "gts4l-adc-tm-policy.h"
+int main(void)
+{
+	unsigned int raw,lo,hi,i,j,expected;
+	unsigned char b[8];
+	static const unsigned char ids[]={0x4d,0x51,0x4c};
+	for (i=0;i<GTS4L_TM_POINTS;i++) {
+		expected=(unsigned int)(gts4l_tm_table[i].mv*16384/1875);
+		assert(!gts4l_tm_mc_to_raw(gts4l_tm_table[i].c*1000,&raw) && raw==expected);
+	}
+	assert(gts4l_tm_mc_to_raw(-41000,&raw));
+	assert(gts4l_tm_mc_to_raw(126000,&raw));
+	assert(gts4l_tm_mc_to_raw(25001,&raw));
+	assert(gts4l_tm_pair(25000,25000,&lo,&hi));
+	assert(gts4l_tm_pair(30000,25000,&lo,&hi));
+	assert(!gts4l_tm_pair(25000,85000,&lo,&hi) && lo<hi);
+	for (i=1;i<=3;i++) {
+		assert(!gts4l_tm_slot(i,25000,85000,b));
+		assert(b[0]==ids[i-1] && (unsigned int)(b[1]|(b[2]<<8))==lo &&
+		       (unsigned int)(b[3]|(b[4]<<8))==hi && b[5]==1 &&
+		       b[6]==0x12 && b[7]==0x83);
+	}
+	assert(gts4l_tm_slot(0,25000,85000,b));
+	assert(gts4l_tm_slot(4,25000,85000,b));
+	for (i=0;i<8;i++) {
+		assert(gts4l_tm_pending(i,1U<<i,0,0x83)==1);
+		assert(gts4l_tm_pending(i,0,1U<<i,0x83)==2);
+		assert(gts4l_tm_pending(i,1U<<i,1U<<i,0x83)==3);
+		assert(gts4l_tm_pending(i,1U<<i,1U<<i,0x03)==0);
+		assert(gts4l_tm_pending(i,1U<<i,1U<<i,0x82)==2);
+		for(j=0;j<8;j++)
+			if(i!=j)
+				assert(!gts4l_tm_pending(i,1U<<j,1U<<j,0x83));
+	}
+	assert(gts4l_tm_active(0x81) && gts4l_tm_active(0x82) &&
+	       gts4l_tm_active(0x83) && !gts4l_tm_active(0x80) &&
+	       !gts4l_tm_active(0x03));
+	puts("M14d3b2a ADC-TM reverse conversion, slot encoding and interrupt mask tests passed");
+	return 0;
+}
+''')
+print("M14d3b2a ADC-TM threshold helpers and read-only configuration diagnostics generated")
+PY
+cc -Wall -Wextra -Werror -I"$donor/drivers/thermal" "$dest/m14d3b2a-threshold-test.c" -o "$dest/m14d3b2a-threshold-test"
+"$dest/m14d3b2a-threshold-test" | tee "$dest/m14d3b2a-threshold-test.log"
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
 config SEC_GTS4LWIFI_PROJECT
@@ -4579,7 +4777,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14d3b1"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14d3b2a"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -5869,6 +6067,9 @@ EOF
 cat > "$dest/M14D3B1-BOOT-GATE.txt" <<'EOF'
 NOT FLASHABLE. Three original ADC-TM temperature zone names use native HC IIO raw measurement and exact original 34-point 1875mV thermistor table. Whole-degree legacy interpolation converted explicitly to native millidegrees; out-of-calibration values rejected, not clamped. No thermal trips, ADC-TM hardware writes, autonomous monitoring or IRQ claims. Four original slots and provider references preserved; VPH ICNSS client not restored. Original configurable trip ABI and reverse scaling, bank/IRQ synchronization, hardware monitoring and runtime validation remain boot blockers. Do not boot.
 EOF
+cat > "$dest/M14D3B2A-BOOT-GATE.txt" <<'EOF'
+NOT FLASHABLE. ADC-TM reverse scaling preserves original integer Celsius interpolation and 16384/1875 threshold encoding. Whole-degree inputs only; out-of-range, inverted and equal thresholds rejected. Pure slot-block encoder for slots 1-3 excludes VPH slot 0. Host tests exercise all 34 calibration points, warm/cool comparator direction, slot encoding, masked interrupts, cross-slot isolation and bank-active predicate. Read-only bank_configuration sysfs diagnostic reads configuration of all eight hardware slots; does not read IRQ status or data, and is not atomic with firmware. No DT changes, bank writes, IRQ claims, timer setup, autonomous threshold activation or ICNSS callback integration. Original HC re-enable helper reads CTL rather than EN and masks away threshold interrupt bits; do not copy that logic. Hardware slot encoding and timer semantics remain unvalidated on-device. Prior boot blockers remain.
+EOF
 # Refresh source manifest to include the actual activated DTS files.
 git add -A
 git diff --cached --stat > "$dest/source-diff-stat.txt"
@@ -5918,6 +6119,8 @@ printf 'M13c.2 section mismatch gate PASSED\n'
 # Validate the independently rebuilt binary and its embedded config.
 "${CROSS_COMPILE}readelf" -h "$out/vmlinux" > "$dest/m7-elf-header.txt"
 "${CROSS_COMPILE}nm" --defined-only "$out/vmlinux" > "$dest/m7-linked-symbols.txt"
+grep -Eq '[[:space:]]bank_configuration_show$' "$dest/m7-linked-symbols.txt"
+printf 'M14d3b2a native ADC-TM configuration diagnostic linked\n'
 test -s "$out/drivers/thermal/gts4l-adc-tm-measure.o"
 for sym in gts4l_tm_probe gts4l_tm_temp; do grep -Eq "[[:space:]]${sym}$" "$dest/m7-linked-symbols.txt"; done
 printf 'M14d3b1 native ADC-TM measurement driver linked\n'
@@ -6009,5 +6212,5 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M14d3b1.
+# No AK3 installer or boot image is produced at M14d3b2a.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
