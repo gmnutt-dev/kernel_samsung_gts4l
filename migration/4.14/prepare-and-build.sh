@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M14c\nstatus=Samsung battery raw ADC error propagation and charging interlock trial, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M14d1\nstatus=Samsung AP and WiFi thermistor IIO port and SoC thermal policy audit, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -2449,6 +2449,177 @@ for path in base.rglob("*.c"):
 (dest/"m14c-charge-and-adc-callers.txt").write_text("\n".join(rows)+"\n")
 print("M14c raw IIO success corrected; invalid thermistor sample interlock and charging command error handling installed")
 PY
+# M14d1: preserve Samsung AP/WiFi temperature ABI and calibration.
+# Native IIO supplies the original raw HC codes; no fabricated temperature.
+python3 - "$donor" "$samsung" "$dest" <<'PY'
+from pathlib import Path
+import sys,re
+root,old,dest=map(Path,sys.argv[1:])
+p=old/"drivers/hwmon/sec_thermistor.c"
+s=p.read_text()
+def edit(s,a,b):
+    assert s.count(a)==1,(a,s.count(a))
+    return s.replace(a,b)
+h=(old/"include/linux/platform_data/sec_thermistor.h").read_text()
+h=edit(h,"#include <linux/qpnp/qpnp-adc.h>","#include <linux/types.h>")
+(root/"include/linux/platform_data/sec_thermistor.h").write_text(h)
+s=edit(s,"#include <linux/iio/consumer.h>","#include <linux/iio/consumer.h>\n#include <linux/iio/iio.h>\n#include <linux/mutex.h>")
+s=edit(s,"struct qpnp_vadc_chip *therm_vadc_dev;","static DEFINE_MUTEX(sec_therm_lock);")
+s=edit(s,"\tstruct qpnp_vadc_chip\t*vadc_dev;","\tstruct iio_channel *adc;")
+s=edit(s,"\tof_property_read_u32(np, \"adc_channel\", &channel);","\tif (of_property_read_u32(np, \"adc_channel\", &channel))\n\t\treturn ERR_PTR(-EINVAL);")
+s=edit(s,"if (len1 != len2) {","if (len1 != len2 || len1 < 2 * sizeof(u32) || len1 % sizeof(u32)) {")
+s=edit(s,"\t\tpdata->adc_table[i].temperature = (int)temp;","\t\tpdata->adc_table[i].temperature = (int)temp;\n\t\tif (adc > 0x7fff || (i && pdata->adc_table[i-1].adc >= (int)adc))\n\t\t\treturn ERR_PTR(-EINVAL);")
+a=s.index("static int sec_therm_get_adc_data(")
+b=s.index("static int convert_adc_to_temper(",a)
+s=s[:a]+r'''static int sec_therm_get_adc_data(struct sec_therm_info *info)
+{
+	int adc, min_adc = 0, max_adc = 0, total = 0, i, rc;
+
+	for (i = 0; i < ADC_SAMPLING_CNT; i++) {
+		rc = iio_read_channel_raw(info->adc, &adc);
+		if (rc != IIO_VAL_INT)
+			return rc < 0 ? rc : -EIO;
+		if (adc < 0 || adc > 0x7fff)
+			return -ERANGE;
+		if (!i)
+			min_adc = max_adc = adc;
+		else {
+			min_adc = min(min_adc, adc);
+			max_adc = max(max_adc, adc);
+		}
+		total += adc;
+	}
+	adc = (total - min_adc - max_adc) / (ADC_SAMPLING_CNT - 2);
+	/* Out-of-table measurements cannot be distinguished from a fault. */
+	if (adc < info->pdata->adc_table[0].adc ||
+	    adc > info->pdata->adc_table[info->pdata->adc_arr_size-1].adc)
+		return -ERANGE;
+	return adc;
+}
+
+'''+s[b:]
+s=edit(s,"\tif (!info->pdata->adc_table || !info->pdata->adc_arr_size) {\n\t\t/* using fake temp */\n\t\treturn 300;\n\t}","\t/* Table shape is validated before publishing the device. */")
+s=edit(s,"\treturn sprintf(buf, \"%d\\n\", adc);","\tif (adc < 0)\n\t\treturn adc;\n\treturn sprintf(buf, \"%d\\n\", adc);")
+a=s.index("int sec_therm_get_ap_temperature(void)")
+b=s.index("static struct platform_driver sec_thermistor_driver",a)
+s=s[:a]+r'''int sec_therm_get_ap_temperature(void)
+{
+	int adc, ret = -ENODEV;
+
+	mutex_lock(&sec_therm_lock);
+	if (g_ap_therm_info) {
+		adc = sec_therm_get_adc_data(g_ap_therm_info);
+		ret = adc < 0 ? adc : convert_adc_to_temper(g_ap_therm_info, adc);
+	}
+	mutex_unlock(&sec_therm_lock);
+	return ret;
+}
+
+static int sec_therm_probe(struct platform_device *pdev)
+{
+	const struct of_device_id *id = of_match_device(sec_therm_match, &pdev->dev);
+	const struct platform_device_id *pdev_id;
+	struct sec_therm_platform_data *pdata;
+	struct sec_therm_info *info;
+	int ret;
+
+	if (!id)
+		return -ENODEV;
+	pdev_id = id->data;
+	if (pdev_id->driver_data != TYPE_SEC_THREM_AP &&
+	    pdev_id->driver_data != TYPE_SEC_THREM_WF)
+		return -ENODEV;
+	pdata = sec_therm_parse_dt(pdev);
+	if (IS_ERR(pdata))
+		return PTR_ERR(pdata);
+	if (!pdata || pdata->adc_channel !=
+	    (pdev_id->driver_data == TYPE_SEC_THREM_AP ? 0x4d : 0x57))
+		return -EINVAL;
+	info = devm_kzalloc(&pdev->dev, sizeof(*info), GFP_KERNEL);
+	if (!info)
+		return -ENOMEM;
+	info->pdata = pdata;
+	info->adc = devm_iio_channel_get(&pdev->dev, "therm");
+	if (IS_ERR(info->adc))
+		return PTR_ERR(info->adc);
+	if (IS_ERR_OR_NULL(sec_class))
+		return -EPROBE_DEFER;
+	strlcpy(info->name, pdev_id->name, sizeof(info->name));
+
+	mutex_lock(&sec_therm_lock);
+	if (sec_therm_single_inst[pdev_id->driver_data]) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+	info->dev = device_create(sec_class, &pdev->dev, 0, info,
+				  "%s", pdev_id->name);
+	if (IS_ERR(info->dev)) {
+		ret = PTR_ERR(info->dev);
+		goto unlock;
+	}
+	ret = sysfs_create_group(&info->dev->kobj, &sec_therm_attr_group);
+	if (ret)
+		goto unregister;
+	info->hwmon_dev = hwmon_device_register(info->dev);
+	if (IS_ERR(info->hwmon_dev)) {
+		ret = PTR_ERR(info->hwmon_dev);
+		goto remove_group;
+	}
+	platform_set_drvdata(pdev, info);
+	sec_therm_single_inst[pdev_id->driver_data] = true;
+	if (pdev_id->driver_data == TYPE_SEC_THREM_AP)
+		g_ap_therm_info = info;
+	mutex_unlock(&sec_therm_lock);
+	return 0;
+remove_group:
+	sysfs_remove_group(&info->dev->kobj, &sec_therm_attr_group);
+unregister:
+	device_unregister(info->dev);
+unlock:
+	mutex_unlock(&sec_therm_lock);
+	return ret;
+}
+
+static int sec_therm_remove(struct platform_device *pdev)
+{
+	const struct of_device_id *id = of_match_device(sec_therm_match, &pdev->dev);
+	const struct platform_device_id *pdev_id = id->data;
+	struct sec_therm_info *info = platform_get_drvdata(pdev);
+
+	mutex_lock(&sec_therm_lock);
+	if (g_ap_therm_info == info)
+		g_ap_therm_info = NULL;
+	sec_therm_single_inst[pdev_id->driver_data] = false;
+	mutex_unlock(&sec_therm_lock);
+	hwmon_device_unregister(info->hwmon_dev);
+	sysfs_remove_group(&info->dev->kobj, &sec_therm_attr_group);
+	device_unregister(info->dev);
+	platform_set_drvdata(pdev, NULL);
+	return 0;
+}
+
+'''+s[b:]
+assert "qpnp_vadc" not in s
+(root/"drivers/hwmon/sec_thermistor.c").write_text(s)
+p=root/"drivers/hwmon/Makefile"
+assert "sec_thermistor.o" not in p.read_text()
+p.write_text(p.read_text()+"\nobj-$(CONFIG_SEC_GTS4LWIFI_PROJECT) += sec_thermistor.o\n")
+# Verify the native TSENS split against the original physical offsets.
+a=(old/"drivers/thermal/msm-tsens.c").read_text()
+b=(root/"drivers/thermal/tsens2xxx.c").read_text()
+pairs=[("TSENS_TM_INT_EN","TSENS_TM_INT_EN"),("TSENS_TM_UPPER_LOWER_INT_STATUS","TSENS_TM_UPPER_LOWER_INT_STATUS"),("TSENS_TM_UPPER_LOWER_INT_CLEAR","TSENS_TM_UPPER_LOWER_INT_CLEAR"),("TSENS_TM_UPPER_LOWER_INT_MASK","TSENS_TM_UPPER_LOWER_INT_MASK"),("TSENS_TM_CRITICAL_INT_STATUS","TSENS_TM_CRITICAL_INT_STATUS"),("TSENS_TM_CRITICAL_INT_CLEAR","TSENS_TM_CRITICAL_INT_CLEAR"),("TSENS_TM_CRITICAL_INT_MASK","TSENS_TM_CRITICAL_INT_MASK"),("TSENS_TM_UPPER_LOWER_THRESHOLD","TSENS_TM_SN_UPPER_LOWER_THRESHOLD"),("TSENS_TM_SN_CRITICAL_THRESHOLD","TSENS_TM_SN_CRITICAL_THRESHOLD"),("TSENS_TM_TRDY","TSENS_TM_TRDY")]
+def offset(text,key):
+    m=re.search(r"^#define\s+"+key+r"\(n\)\s+\(\(n\)\s*\+\s*(0x[0-9a-fA-F]+)\)",text,re.M)
+    assert m,key
+    return int(m[1],16)
+rows=["legacy_register\tnative_register\tlegacy_offset\tnative_offset"]
+for x,y in pairs:
+    u,v=offset(a,x),offset(b,y)
+    assert u==0x1000+v,(x,u,v)
+    rows.append(f"{x}\t{y}\t{u:#x}\t{v:#x}")
+(dest/"m14d1-tsens-register-offsets.tsv").write_text("\n".join(rows)+"\n")
+print("M14d1 AP/WiFi raw IIO thermistor port; 10 TSENS register offsets validated")
+PY
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
 config SEC_GTS4LWIFI_PROJECT
@@ -2578,12 +2749,13 @@ scripts/config --file "$out/.config" \
     --enable USB --enable USB_GADGET --enable USB_DWC3 \
     --enable USB_DWC3_DUAL_ROLE --enable USB_DWC3_MSM \
     --disable USB_DWC3_QCOM --disable USB_DWC3_OF_SIMPLE \
-    --enable IIO --enable REGMAP_SPMI \
+    --enable HWMON --enable IIO --enable REGMAP_SPMI \
+    --enable THERMAL --enable THERMAL_OF --enable THERMAL_TSENS \
     --enable IKCONFIG --enable IKCONFIG_PROC --enable ZRAM \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14c"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14d1"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -3415,6 +3587,60 @@ for dtb in sorted(dest.glob("*.dtb")):
         subprocess.run(["dtc","-I","dts","-O","dtb","-o",str(dtb),str(target)],stderr=err,check=True)
     assert parse(dtb)==final14b,(dtb,"M14b DT roundtrip changed properties")
     print("M14b",dtb.name,"HC IIO provider and four raw thermistor mappings activated in trial DTB; legacy ADC-TM unchanged")
+    # Samsung thermistor bindings: exact old raw tables and channel IDs.
+    therms=[]
+    for compat,ch,label in [("samsung,sec-ap-thermistor",0x4d,"msm_therm"),("samsung,sec-wf-thermistor",0x57,"wifi_therm")]:
+        paths=[p for p,v in final14b.items() if compat.encode() in v.get("compatible",b"").split(b"\0")]
+        assert len(paths)==1,(dtb,compat,paths)
+        path=paths[0];v=final14b[path]
+        assert cells(v["qcom,therm-vadc"])==[vh] and cells(v["adc_channel"])==[ch]
+        assert channels[ch][1]["label"]==label.encode()+b"\0"
+        assert channels[ch][1]["qcom,calibration-type"]==b"ratiometric\0"
+        x=cells(v["adc_array"])
+        y=[n if n<2**31 else n-2**32 for n in cells(v["temp_array"])]
+        assert len(x)==len(y)==23 and all(a<b for a,b in zip(x,x[1:]))
+        assert y==list(range(900,-201,-50))
+        assert "io-channels" not in v and "io-channel-names" not in v
+        put(path,"io-channels",vh,ch)
+        put(path,"io-channel-names","therm",typ="s")
+        therms.append(path)
+    final14d1=parse(dtb)
+    assert all(final14d1[p]==v for p,v in final14b.items() if p not in therms)
+    for p in therms:
+        assert {k:v for k,v in final14d1[p].items() if k not in ("io-channels","io-channel-names")}==final14b[p]
+    # Preserve SoC thermal policy; inventory native split resources but do not
+    # activate TSENS without verified thermal zones/cooling and reset policy.
+    tsens=[(p,v) for p,v in final14d1.items() if b"qcom,msm8998-tsens" in v.get("compatible",b"").split(b"\0")]
+    assert len(tsens)==2
+    rows=[]
+    for p,v in sorted(tsens,key=lambda t:cells(t[1]["reg"])[0]):
+        base,size=cells(v["reg"])
+        assert base in (0x10aa000,0x10ad000) and size==0x2000
+        assert v["reg-names"]==b"tsens_physical\0"
+        cl=cells(v["qcom,client-id"]);hw=cells(v["qcom,sensor-id"])
+        assert len(cl)==len(hw)==cells(v["qcom,sensors"])[0]
+        for cid,hid in zip(cl,hw):
+            rows.append((p,cid,hid,hex(base),hex(base+0x1000),"candidate only"))
+    assert len(rows)==20 and len({r[1] for r in rows})==20
+    with (dest/(dtb.stem+".m14d1-tsens-map.tsv")).open("w") as f:
+        w=csv.writer(f,delimiter="\t",lineterminator="\n")
+        w.writerow(["node","legacy_client","hardware_id","srot_base","tm_base","status"]);w.writerows(rows)
+    policy=[(p,v) for p,v in final14d1.items() if b"qcom,msm-thermal" in v.get("compatible",b"").split(b"\0")]
+    assert len(policy)==1
+    path,v=policy[0]
+    for k,val in [("qcom,poll-ms",100),("qcom,therm-reset-temp",115),("qcom,core-limit-temp",70),("qcom,hotplug-temp",105)]:
+        assert cells(v[k])==[val],(dtb,k)
+    with (dest/(dtb.stem+".m14d1-soc-policy.tsv")).open("w") as f:
+        w=csv.writer(f,delimiter="\t",lineterminator="\n")
+        w.writerow(["node","property","original_bytes_hex"])
+        for p,props in final14d1.items():
+            if p==path or p.startswith(path+"/"):
+                w.writerows((p,k,v.hex()) for k,v in sorted(props.items()))
+    with (dest/(dtb.stem+".m14d1.dtc.log")).open("w") as err:
+        subprocess.run(["dtc","-I","dtb","-O","dts","-o",str(target),str(dtb)],stderr=err,check=True)
+        subprocess.run(["dtc","-I","dts","-O","dtb","-o",str(dtb),str(target)],stderr=err,check=True)
+    assert parse(dtb)==final14d1,(dtb,"M14d1 DT roundtrip changed properties")
+    print("M14d1",dtb.name,"AP/WiFi thermistors mapped; 46 calibration points; 20 TSENS IDs audited; SoC policy unchanged")
     print("M11",dtb.name,"redirects",len(m11changes),"unmapped activated-provider references",len(m11unmapped),"active",sum(x[3].startswith("ACTIVE") for x in m11unmapped))
 
     report.extend((dtb.name,*x) for x in changes)
@@ -3461,6 +3687,9 @@ NOT FLASHABLE. M14b adds a PM8998-specific raw-only IIO provider with original H
 EOF
 cat > "$dest/M14C-BOOT-GATE.txt" <<'EOF'
 NOT FLASHABLE. M14c corrects positive IIO_VAL_INT success handling, rejects unsupported processed voltage paths, corrects false-success ADC temperature errors, validates sample count and physical table boundaries, and requires a complete four-sensor sample before normal charge enables. Trial latch persists until reboot; invalid readings do not overwrite reported temperatures as a group. Main battery monitor skips recharge/current selection after a fault; normal charging command propagates supply errors and attempts charging off on enable failure. Legacy direct charger controls, initial charger hardware state, concurrency across power_supply callbacks, sysfs status reporting, PM suspend/polling, ADC-TM and actual fail-safe shutdown are NOT validated. No claim of physical charging safety; do not boot this trial. Original DT charging policy untouched.
+EOF
+cat > "$dest/M14D1-BOOT-GATE.txt" <<'EOF'
+NOT FLASHABLE. M14d1 ports Samsung AP/WiFi thermistor raw ADC measurements, preserves sec class names and deci-C temperature ABI, rejects invalid/out-of-table measurements, preserves original seven-sample trimmed average, and audits 20 legacy TSENS sensor IDs and ten register offsets. Native TSENS compiled but resource binding and thermal zone/cooling/reset policy migration remain incomplete; ADC-TM, PMIC alarms, ICNSS clients and charging interlock hardware behavior remain blockers. No change to original thermal limits. Do not boot this trial.
 EOF
 # Refresh source manifest to include the actual activated DTS files.
 git add -A
@@ -3511,6 +3740,10 @@ printf 'M13c.2 section mismatch gate PASSED\n'
 # Validate the independently rebuilt binary and its embedded config.
 "${CROSS_COMPILE}readelf" -h "$out/vmlinux" > "$dest/m7-elf-header.txt"
 "${CROSS_COMPILE}nm" --defined-only "$out/vmlinux" > "$dest/m7-linked-symbols.txt"
+test -s "$out/drivers/hwmon/sec_thermistor.o"
+grep -Eq '[[:space:]]sec_therm_get_ap_temperature$' "$dest/m7-linked-symbols.txt"
+test -s "$out/drivers/thermal/msm-tsens.o"
+printf 'M14d1 Samsung thermistor ABI and native TSENS compiled\n'
 test -s "$out/drivers/iio/adc/gts4l-pm8998-hc.o"
 grep -Eq '[[:space:]]hc_read_raw$' "$dest/m7-linked-symbols.txt"
 printf 'M14b HC raw IIO provider object and read callback linked\n'
@@ -3571,5 +3804,5 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M14c.
+# No AK3 installer or boot image is produced at M14d1.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
