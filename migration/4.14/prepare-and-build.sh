@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M14d3b2b3b2\nstatus=ADC-TM driver-local legacy trip sysfs trial, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M14d3c\nstatus=VPH voltage measurement and ICNSS optional feature audit, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -5976,6 +5976,143 @@ print("M14d3b2b3b2 driver-local legacy trip and mode files generated")
 PY
 cc -O2 -Wall -Wextra -Werror -I"$donor/drivers/thermal" "$dest/m14d3b2b3b2-abi-test.c" -o "$dest/m14d3b2b3b2-abi-test"
 "$dest/m14d3b2b3b2-abi-test" | tee "$dest/m14d3b2b3b2-abi-test.log"
+# M14d3c: VPH measurement and original ICNSS voltage policy audit.
+# Original Samsung disables VBATT by default; donor has no VBATT client.
+# No slot-zero writes, WLAN firmware messages or changes to ICNSS lifecycle.
+python3 - "$donor" "$samsung" "$dest" <<'PY'
+from pathlib import Path
+import sys,re
+root,old,dest=map(Path,sys.argv[1:])
+legacy=(old/"drivers/soc/qcom/icnss.c").read_text()
+native=(root/"drivers/soc/qcom/icnss.c").read_text()
+common=(old/"drivers/hwmon/qpnp-adc-common.c").read_text()
+hdr=(old/"include/linux/qpnp/qpnp-adc.h").read_text()
+for k,v in {"HIGH":3600000,"LOW":3450000,"GUARD":20000}.items():
+    assert re.search(r"^#define\s+ICNSS_THRESHOLD_"+k+r"\s+"+str(v)+r"\b",legacy,re.M)
+assert re.search(r"^#define\s+ICNSS_QUIRKS_DEFAULT\s+\(BIT\(VBATT_DISABLE\)",legacy,re.M)
+for n in ("qpnp_adc_tm_channel_measure","qpnp_adc_tm_disable_chan_meas","wlfw_vbatt_send_sync_msg"):
+    assert n in legacy and n not in native,n
+assert re.search(r"qpnp_vadc_amux_scaling_ratio\[\]\s*=\s*\{\s*\{1,\s*1\},\s*\{1,\s*3\}",hdr)
+for k,v in {"QPNP_VADC_HC_VREF_CODE":"0x4000","QPNP_VADC_HC_VDD_REFERENCE_MV":"1875","QPNP_VADC_HC_MAX_CODE":"0x7FFF"}.items():
+    assert re.search(r"^#define\s+"+k+r"\s+"+v+r"\b",common,re.M|re.I)
+for n in ("scale_voltage *= (adc_properties->adc_vdd_reference * 1000);","scale_voltage *= chan_properties->offset_gain_denominator;","low_thr = (param->low_thr/param->gain_den);","high_thr = (param->high_thr/param->gain_den);"):
+    assert n in common,n
+p=root/"drivers/thermal/gts4l-adc-tm-policy.h"
+s=p.read_text()
+assert s.count("#endif\n")==1
+s=s.replace("#endif\n",r'''/* VPH_PWR: original HC unity ADC gain and external 1:3 prescale.
+ * Match Samsung's integer rounding order, reject invalid codes. */
+#define GTS4L_VPH_LOW_UV 3450000U
+#define GTS4L_VPH_HIGH_UV 3600000U
+#define GTS4L_VPH_GUARD_UV 20000U
+static inline int gts4l_vph_raw_to_uv(int raw, unsigned int *uv)
+{
+	if (raw<0 || raw>0x7fff)
+		return -1;
+	*uv=(unsigned int)(((unsigned long long)raw*1875000)/16384)*3;
+	return 0;
+}
+static inline int gts4l_vph_uv_to_raw(unsigned int uv, unsigned int *raw)
+{
+	unsigned long long code=(unsigned long long)(uv/3)*16384/1875000;
+	if (code>0x7fff)
+		return -1;
+	*raw=(unsigned int)code;
+	return 0;
+}
+/* Reproduce original ICNSS notification policy, not a firmware client.
+ * Below/above limits request only the recovery comparator. */
+static inline unsigned int gts4l_vph_window(unsigned int uv,
+	unsigned int *low, unsigned int *high)
+{
+	if (uv<GTS4L_VPH_LOW_UV) {
+		*low=0;
+		*high=GTS4L_VPH_LOW_UV+GTS4L_VPH_GUARD_UV;
+		return 2;
+	}
+	if (uv>GTS4L_VPH_HIGH_UV) {
+		*low=GTS4L_VPH_HIGH_UV-GTS4L_VPH_GUARD_UV;
+		*high=0;
+		return 1;
+	}
+	*low=GTS4L_VPH_LOW_UV;
+	*high=GTS4L_VPH_HIGH_UV;
+	return 3;
+}
+#endif
+''')
+p.write_text(s)
+p=root/"drivers/thermal/gts4l-adc-tm-measure.c"
+s=p.read_text()
+def edit(a,b):
+    global s
+    assert s.count(a)==1,(a,s.count(a))
+    s=s.replace(a,b)
+edit("struct gts4l_tm_sensor sensor[3];","struct iio_channel *vph;\n\tstruct gts4l_tm_sensor sensor[3];")
+edit("static int gts4l_tm_probe(",r'''/* Fresh native VADC reading only: never touches ADC-TM slot zero. */
+static ssize_t vph_voltage_uv_show(struct device *dev,
+	struct device_attribute *attr, char *buf)
+{
+	struct gts4l_tm *tm=dev_get_drvdata(dev);
+	int raw,rc;
+	unsigned int uv;
+
+	rc=iio_read_channel_raw(tm->vph,&raw);
+	if (rc!=IIO_VAL_INT)
+		return rc<0 ? rc : -EIO;
+	if (gts4l_vph_raw_to_uv(raw,&uv))
+		return -ERANGE;
+	return scnprintf(buf,PAGE_SIZE,"%u\n",uv);
+}
+static DEVICE_ATTR_RO(vph_voltage_uv);
+static int gts4l_tm_probe(''')
+edit('of_property_count_strings(dev->of_node, "io-channel-names") != 3','of_property_count_strings(dev->of_node, "io-channel-names") != 4')
+edit("\t/* Resolve all three channels before publishing any thermal zones. */","\ttm->vph=devm_iio_channel_get(dev,\"vph_pwr\");\n\tif (IS_ERR(tm->vph))\n\t\treturn PTR_ERR(tm->vph);\n\t/* Resolve all three channels before publishing any thermal zones. */")
+edit("\tdev_info(dev, \"ADC-TM measurement; explicit multi-slot trial=%u\\n\",",r'''	rc=device_create_file(dev,&dev_attr_vph_voltage_uv);
+	if (rc)
+		goto remove_groups;
+	dev_info(dev, "ADC-TM measurement; explicit multi-slot trial=%u\n",''')
+edit("\tdevice_remove_file(&pdev->dev, &dev_attr_threshold_control);","\tdevice_remove_file(&pdev->dev,&dev_attr_vph_voltage_uv);\n\tdevice_remove_file(&pdev->dev, &dev_attr_threshold_control);")
+p.write_text(s)
+(dest/"m14d3c-vph-test.c").write_text(r'''#include <assert.h>
+#include <stdio.h>
+#include "gts4l-adc-tm-policy.h"
+int main(void)
+{
+	unsigned int raw,uv,lo,hi,mask,expected,reverse,last=0;
+	int i;
+	for(i=0;i<=32767;i++) {
+		assert(!gts4l_vph_raw_to_uv(i,&uv));
+		expected=(unsigned int)((unsigned long long)i*1875000/16384)*3;
+		assert(uv==expected && uv>=last);
+		assert(!gts4l_vph_uv_to_raw(uv,&reverse));
+		assert(reverse<=(unsigned int)i && reverse+1>=(unsigned int)i);
+		last=uv;
+	}
+	assert(gts4l_vph_raw_to_uv(-1,&uv));
+	assert(gts4l_vph_raw_to_uv(32768,&uv));
+	assert(gts4l_vph_uv_to_raw(0xffffffffU,&raw));
+	for(uv=3400000;uv<=3650000;uv++) {
+		mask=gts4l_vph_window(uv,&lo,&hi);
+		if(uv<3450000) assert(mask==2 && lo==0 && hi==3470000);
+		else if(uv>3600000) assert(mask==1 && lo==3580000 && hi==0);
+		else assert(mask==3 && lo==3450000 && hi==3600000);
+		if(mask&1) assert(!gts4l_vph_uv_to_raw(lo,&raw));
+		if(mask&2) assert(!gts4l_vph_uv_to_raw(hi,&raw));
+	}
+	puts("M14d3c VPH 32768 raw codes, 250001 voltage policy cases and bounds passed");
+	return 0;
+}
+''')
+(dest/"m14d3c-icnss-audit.txt").write_text(
+    "Samsung ICNSS VBATT_DISABLE default confirmed. Native donor has no VBATT client.\n"
+    "Legacy VPH 0x83; prescale 1:3; ADC-TM slot 0; absolute calibration; settle 0.\n"
+    "Legacy low/high/guard: 3450000/3600000/20000 microvolts.\n"
+    "Native VADC read-only VPH diagnostic and host policy tests only. No firmware message or IRQ client.\n"
+    "Slot zero remains reserved; optional firmware feature deferred pending runtime requirements.\n")
+PY
+cc -O2 -Wall -Wextra -Werror -I"$donor/drivers/thermal" "$dest/m14d3c-vph-test.c" -o "$dest/m14d3c-vph-test"
+"$dest/m14d3c-vph-test" | tee "$dest/m14d3c-vph-test.log"
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
 config SEC_GTS4LWIFI_PROJECT
@@ -6112,7 +6249,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14d3b2b3b2"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14d3c"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -7308,8 +7445,8 @@ for dtb in sorted(dest.glob("*.dtb")):
         assert ("qcom,thermal-node" in v)==therm
         assert cells(v["qcom,hw-settle-time"])==[2 if therm else 0]
     put(tm,"compatible","samsung,gts4l-adc-tm-measure",typ="s")
-    put(tm,"io-channels",vh,0x4d,vh,0x51,vh,0x4c)
-    put(tm,"io-channel-names","msm_therm","quiet_therm","xo_therm",typ="s")
+    put(tm,"io-channels",vh,0x4d,vh,0x51,vh,0x4c,vh,0x83)
+    put(tm,"io-channel-names","msm_therm","quiet_therm","xo_therm","vph_pwr",typ="s")
     final14d3b1=parse(dtb)
     assert set(final14d3b1)==set(final14d3a)
     assert all(final14d3b1[p]==v for p,v in final14d3a.items() if p!=tm)
@@ -7322,7 +7459,7 @@ for dtb in sorted(dest.glob("*.dtb")):
         subprocess.run(["dtc","-I","dtb","-O","dts","-o",str(target),str(dtb)],stderr=err,check=True)
         subprocess.run(["dtc","-I","dts","-O","dtb","-o",str(dtb),str(target)],stderr=err,check=True)
     assert parse(dtb)==final14d3b1,(dtb,"M14d3b1 DT roundtrip changed properties")
-    print("M14d3b1",dtb.name,"4 original ADC-TM slots audited; 3 native thermal measurement mappings; no threshold programming")
+    print("M14d3c",dtb.name,"3 native thermal measurements and 1 read-only VPH channel; slot zero remains reserved")
     print("M11",dtb.name,"redirects",len(m11changes),"unmapped activated-provider references",len(m11unmapped),"active",sum(x[3].startswith("ACTIVE") for x in m11unmapped))
 
     report.extend((dtb.name,*x) for x in changes)
@@ -7421,6 +7558,9 @@ EOF
 cat > "$dest/M14D3B2B3B2-BOOT-GATE.txt" <<'EOF'
 NOT FLASHABLE. Opt-in driver-local legacy trip_point_0/1_type, trip_point_0/1_temp and mode sysfs attributes on ADC-TM thermal zones only, no shared thermal core modifications. Legacy trip values whole Celsius; native temp stays millidegrees, so complete legacy units ABI is not restored. No default trips; enable only explicitly configured comparators and stage requests while mode disabled. Uses conservative stop/restore/rebuild for live changes, may interrupt other windows and lose pending events; failed rebuild latches fault, clears requests and forbids rearm. No live status writes, independent single-sided threshold encoding preserves disabled threshold bytes. Legacy and diagnostic bank requests excluded from concurrent ownership. No native core-managed trips, full vendor HAL compatibility, hardware failure injection, status semantics, wake/suspend support, firmware arbitration, optional supply votes or ICNSS integration. Prior blockers remain. Do not boot.
 EOF
+cat > "$dest/M14D3C-BOOT-GATE.txt" <<'EOF'
+NOT FLASHABLE. Original Samsung ICNSS VBATT_DISABLE default and donor absence of VBATT client verified. Add read-only VPH voltage diagnostic using native IIO raw channel 0x83 and source-derived 1:3 absolute HC scaling. All three DT revisions retain original ADC-TM slot mappings and append VPH IIO consumer. Legacy ICNSS low/high/guard policy covered by host tests but not connected to hardware thresholds or WLAN firmware. Slot zero remains reserved; no ICNSS lifecycle, QMI protocol, IRQ or regulator changes. Optional active VBATT monitoring deferred unless runtime evidence establishes need. Existing thermal IRQ, suspend/wake, legacy ABI, bank arbitration, voltage votes, hardware validation and boot blockers remain. No boot image or installer.
+EOF
 # Refresh source manifest to include the actual activated DTS files.
 git add -A
 git diff --cached --stat > "$dest/source-diff-stat.txt"
@@ -7480,6 +7620,8 @@ grep -Eq '[[:space:]]threshold_control_store$' "$dest/m7-linked-symbols.txt"
 printf 'M14d3b2b3b1 live comparator control linked\n'
 for sym in legacy_trip_show legacy_trip_store legacy_mode_show legacy_mode_store; do grep -Eq "[[:space:]]${sym}$" "$dest/m7-linked-symbols.txt"; done
 printf 'M14d3b2b3b2 legacy trip sysfs trial linked\n'
+grep -Eq '[[:space:]]vph_voltage_uv_show$' "$dest/m7-linked-symbols.txt"
+printf 'M14d3c VPH read-only diagnostic linked\n'
 test -s "$out/drivers/thermal/gts4l-adc-tm-measure.o"
 for sym in gts4l_tm_probe gts4l_tm_temp; do grep -Eq "[[:space:]]${sym}$" "$dest/m7-linked-symbols.txt"; done
 printf 'M14d3b1 native ADC-TM measurement driver linked\n'
@@ -7571,5 +7713,5 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M14d3b2b3b2.
+# No AK3 installer or boot image is produced at M14d3c.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
