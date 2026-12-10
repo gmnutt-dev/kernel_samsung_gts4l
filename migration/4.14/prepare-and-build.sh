@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M11.1: preserve validated Samsung DSI PLL supplies in the M11 provider trial. Samsung hardware graft onto the OnePlus CAF 4.14 kernel.
+# M12a: audit Samsung GPU voltage voting and correct the native GPU droop register. Samsung hardware graft onto the OnePlus CAF 4.14 kernel.
 # Never flash this integration trial: compiling is not proof of board compatibility.
 set -euo pipefail
 dest="$(realpath "$1")"
@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M11.1\nstatus=CPU/MMCC/DSI provider activation trial, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M12a\nstatus=GPU voltage audit and native GPU register correction trial, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -1179,6 +1179,35 @@ b='\telse {\n\t\trc = -EINVAL;\n\t\tgoto err;\n\t}\n\n\treturn rc;\n\nerr:\n\tmd
 assert s.count(a)==1
 p.write_text(s.replace(a,b))
 PY
+# M12a: the donor mistakenly writes the droop detector bit to the
+# GFX3D CBCR (bit 0 is its branch enable). Verify the Samsung hardware
+# register definitions and original sequence before correcting it.
+python3 - "$donor" "$samsung" <<'PY'
+from pathlib import Path
+import re,sys
+root,old=map(Path,sys.argv[1:])
+hw=(old/"include/dt-bindings/clock/msm-clocks-hwio-8998.h").read_text()
+for name,val in (("GPUCC_GPU_DD_WRAP_CTRL",0x430),("GPUCC_GFX3D_CBCR",0x1098)):
+    m=re.search(r"^#define\s+"+name+r"\s+(0x[0-9a-fA-F]+)\b",hw,re.M)
+    assert m and int(m[1],16)==val,(name,val)
+legacy=(old/"drivers/clk/msm/clock-gpu-8998.c").read_text()
+for evidence in ('virt_base_gfx + GPUCC_GPU_DD_WRAP_CTRL',
+                 '"qcom,gfxfreq-speedbin0"',
+                 '"qcom,gfxfreq-mx-speedbin0"',
+                 'devm_regulator_get(&pdev->dev, "vdd_mx")'):
+    # The last call spans lines in the original source.
+    assert evidence in re.sub(r'\s+', ' ', legacy),(evidence)
+p=root/"drivers/clk/qcom/gpucc-msm8998.c"
+s=p.read_text()
+a="\t/* Tweak droop detector (GPUCC_GPU_DD_WRAP_CTRL) to reduce leakage */\n\tregmap_write_bits(regmap, gpucc_gfx3d_clk.clkr.enable_reg, BIT(0), BIT(0));\n\n"
+assert s.count(a)==1
+s=s.replace(a,"")
+a="\tenable_gfx_crc(base);\n"
+assert s.count(a)==1
+s=s.replace(a,a+"\n\t/* GPUCC_GPU_DD_WRAP_CTRL is not the graphics branch CBCR. */\n\tregmap_update_bits(regmap, 0x0430, BIT(0), BIT(0));\n")
+p.write_text(s)
+print("M12a GPU droop register corrected from CBCR 0x1098 to 0x0430")
+PY
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
 config SEC_GTS4LWIFI_PROJECT
@@ -1312,7 +1341,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m11.1"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m12a"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -1844,6 +1873,33 @@ for dtb in sorted(dest.glob("*.dtb")):
         subprocess.run(["dtc","-I","dtb","-O","dts","-o",str(target),str(dtb)],stderr=err,check=True)
         subprocess.run(["dtc","-I","dts","-O","dtb","-o",str(dtb),str(target)],stderr=err,check=True)
     assert parse(dtb)==after11,(dtb,"M11 roundtrip changed properties")
+    # M12a: validate the Samsung dual-rail data and the donor rate table.
+    # Do not activate full GFXCC until source-clock dual votes, PLL votes,
+    # voltage handoff and CRC power sequence have been reconciled.
+    gf=after11[gfx]
+    assert gf["compatible"]==b"qcom,gfxcc-8998-v2\0",(dtb,gfx)
+    assert gf["vdd_mx-supply"]==gf["vdd_gpu_mx-supply"],(dtb,"MX supply identities")
+    assert gf["vdd_gpucc-supply"]!=gf["vdd_mx-supply"],(dtb,"GX/MX supply identities")
+    rates=[0,180000000,257000000,342000000,414000000,515000000,596000000,670000000,710000000]
+    mx=[0,128,128,128,128,256,256,384,384]
+    expected_gx=[x for i,freq in enumerate(rates) for x in (freq,i,mx[i])]
+    expected_mx=[x for i,freq in enumerate(rates) for x in (freq,mx[i])]
+    assert cells(gf["qcom,gfxfreq-speedbin0"])==expected_gx,(dtb,"GX/MX speedbin")
+    assert cells(gf["qcom,gfxfreq-mx-speedbin0"])==expected_mx,(dtb,"PLL MX speedbin")
+    src=(root/"drivers/clk/qcom/gpucc-msm8998.c").read_text()
+    tbl=re.search(r"static struct freq_tbl ftbl_gfx3d_clk_src\[\] = \{(.*?)\};",src,re.S)
+    assert tbl and [int(x) for x in re.findall(r"\bF\(\s*(\d+),",tbl[1])]==rates[1:],(dtb,"native GPU frequency table")
+    assert "VDD_GPU_MX_FMAX_MAP1(MIN, 1420000500)" in src
+    assert "VDD_GPU_MX_FMAX_MAP3(LOW, 414000000," in src
+    levels=(root/"include/linux/regulator/rpm-smd-regulator.h").read_text()
+    for name,level in (("MIN_SVS",48),("SVS",128),("NOM",256),("TURBO",384)):
+        assert re.search(r"\bRPM_REGULATOR_LEVEL_"+name+r"\s*=\s*"+str(level)+r"\b",levels),name
+    with (dest/(dtb.stem+".m12a-gpu-voltage-audit.tsv")).open("w") as f:
+        w=csv.writer(f,delimiter="\t",lineterminator="\n")
+        w.writerow(["gfx_hz","samsung_gx_corner","samsung_source_mx_level","samsung_pll_mx_min_active","donor_source_mx_vote","donor_branch_mx_level","donor_pll_mx_min_active"])
+        for i,freq in enumerate(rates):
+            w.writerow([freq,i,mx[i],128 if freq else "off", "none",mx[i] if freq else "off",48 if freq else "off"])
+    print("M12a",dtb.name,"eight GPU rates and both Samsung voltage tables verified; full GFXCC remains inactive")
     print("M11",dtb.name,"redirects",len(m11changes),"unmapped activated-provider references",len(m11unmapped),"active",sum(x[3].startswith("ACTIVE") for x in m11unmapped))
 
     report.extend((dtb.name,*x) for x in changes)
@@ -1860,6 +1916,9 @@ with (dest/"m10-rpm-clock-redirects.tsv").open("w") as f:
 PY
 cat > "$dest/M11-BOOT-GATE.txt" <<'EOF'
 NOT FLASHABLE. Trial DTBs activate CPU OSM, early GPUCC, MMCC, JPEG voters and internal DSI PLL providers. All CPU speedbin properties, original regulator supply references and validated DSI GDSC supply subtrees are preserved. Legacy debug controller is explicitly disabled. Full GFXCC still needs GPU MX voltage-vote reconciliation; DP and HDMI PLLs, external audio clock, ADC/thermal, storage and Android ABI are not validated. Any active unresolved references in the M11 reports are blockers. M7-M9 reports describe the baseline rather than final trial DTBs.
+EOF
+cat > "$dest/M12A-BOOT-GATE.txt" <<'EOF'
+NOT FLASHABLE. M12a does not activate full GFXCC. Samsung's source clock votes both GX and MX; donor source votes GX only and its branch votes MX. Samsung's PLL uses the first active entry of the parsed MX class (128); donor PLL uses MIN_SVS (48). Preserve source-clock votes independently of the branch, including GDSC root-clock use. The donor's droop write is corrected to 0x0430 after CRC, following Samsung's sequence. CRC sequencing, handoff, regulator lifetime and rate transitions remain unvalidated. The M11.1 DT activation scope is unchanged.
 EOF
 # Refresh source manifest to include the actual activated DTS files.
 git add -A
@@ -1926,5 +1985,5 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M11.1.
+# No AK3 installer or boot image is produced at M12a.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
