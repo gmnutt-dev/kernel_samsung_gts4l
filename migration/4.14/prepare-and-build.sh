@@ -3,22 +3,49 @@
 # Never flash this integration trial: compiling is not proof of board compatibility.
 set -euo pipefail
 dest="$(realpath "$1")"
-work="$(mktemp -d "${RUNNER_TEMP:-/tmp}/gts4l-414.XXXXXX")"
-trap 'rc=$?; printf "exit_code=%s\n" "$rc" > "$dest/result.txt"; rm -rf -- "$work"; exit "$rc"' EXIT
+# Keep pinned source objects, worktrees and Kbuild output on this runner.
+# Dedicated path outside the Actions checkout; never cache the artifact directory.
+donor_rev=3719013ea210a7a84848027c71ed4146e1f56b7a
+samsung_rev=a6ddd116ae518389c81811fdde7e134a448c2548
+cache_root="$(dirname "$(realpath "$ARTIFACT_ROOT")")/migration414-cache"
+mkdir -p "$cache_root"
+test "$(findmnt -n -o FSTYPE -T "$cache_root")" = tmpfs
+exec 9>"$cache_root/build.lock"
+flock 9
+work="$cache_root/$donor_rev-$samsung_rev"
+mkdir -p "$work"
+trap 'rc=$?; printf "exit_code=%s\n" "$rc" > "$dest/result.txt"; exit "$rc"' EXIT
 donor="$work/donor"
 samsung="$work/samsung"
 out="$work/out"
-donor_rev=3719013ea210a7a84848027c71ed4146e1f56b7a
-samsung_rev=a6ddd116ae518389c81811fdde7e134a448c2548
 checkout() {
     local url="$1" rev="$2" dir="$3"
-    git init -q "$dir"
-    git -C "$dir" fetch --depth=1 --no-tags "$url" "$rev"
-    git -C "$dir" checkout --detach FETCH_HEAD
+    if [[ ! -d "$dir/.git" ]]; then
+        git init -q "$dir"
+    fi
+    if ! git -C "$dir" cat-file -e "$rev^{commit}" 2>/dev/null; then
+        printf 'CACHE MISS: fetching %s %s\n' "$url" "$rev"
+        git -C "$dir" fetch --depth=1 --no-tags "$url" "$rev"
+    else
+        printf 'CACHE HIT: %s %s (no network fetch)\n' "$url" "$rev"
+    fi
+    # Restore the exact pinned base before reapplying the migration recipe.
+    git -C "$dir" reset --hard "$rev"
+    git -C "$dir" clean -fdx
     test "$(git -C "$dir" rev-parse HEAD)" = "$rev"
 }
 checkout https://github.com/OnePlus-5-T/4.14-kernel-oneplus-msm8998.git "$donor_rev" "$donor"
 checkout https://github.com/Inkypen79/kernel_samsung_gts4l.git "$samsung_rev" "$samsung"
+# Preserve out-of-tree build output at a stable path; clean when toolchain
+# or explicit clean-build request changes. Kbuild tracks source/config deps.
+toolchain_id="$(sha256sum "$TOOLCHAIN/bin/aarch64-linux-gnu-gcc" | cut -d ' ' -f1):$(gcc -dumpfullversion -dumpversion)"
+if [[ "${MIGRATION_CLEAN_BUILD:-0}" = 1 || ! -f "$work/toolchain-id" || "$(cat "$work/toolchain-id")" != "$toolchain_id" ]]; then
+    rm -rf -- "$out"
+    printf '%s\n' "$toolchain_id" > "$work/toolchain-id"
+    echo 'Kbuild: clean output'
+else
+    echo 'Kbuild: reusing existing output'
+fi
 mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
