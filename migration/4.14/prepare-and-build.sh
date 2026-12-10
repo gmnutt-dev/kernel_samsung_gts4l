@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M14d2c1\nstatus=Guarded secure thermal reset and LMH source audit trial, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M14d2c2a\nstatus=Native LMH read-only observation and firmware payload test, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -3407,6 +3407,211 @@ for path in sorted((root/"drivers").rglob("*.c")):
 (dest/"m14d2c1-native-lmh-inventory.txt").write_text("\n".join(rows)+"\n")
 print("M14d2c1 original LMH constants verified; guarded SCM reset trial generated; LMH writes unchanged")
 PY
+# M14d2c2a: exact legacy LMH protocol and non-writing observer.
+# Do not claim hardware protection until the secure firmware programming
+# and IRQ ownership path can be validated together.
+python3 - "$donor" "$samsung" "$dest" <<'PY'
+from pathlib import Path
+import sys,re
+root,old,dest=map(Path,sys.argv[1:])
+src=(old/"drivers/thermal/msm_lmh_dcvs.c").read_text()
+for k,v in {"MSM_LIMITS_DCVSH":0x10,"MSM_LIMITS_NODE_DCVS":0x44435653,"MSM_LIMITS_SUB_FN_THERMAL":0x54484d4c,"MSM_LIMITS_ALGO_MODE_ENABLE":0x454e424c,"MSM_LIMITS_HI_THRESHOLD":0x48494748,"MSM_LIMITS_LOW_THRESHOLD":0x4c4f5700,"MSM_LIMITS_ARM_THRESHOLD":0x41524d00,"MSM_LIMITS_CLUSTER_0":0x6370302d,"MSM_LIMITS_CLUSTER_1":0x6370312d}.items():
+    m=re.search(r"^#define\s+"+k+r"\s+(\w+)",src,re.M)
+    assert m and int(m[1],0)==v,(k,v)
+assert "_max = (_val) & 0x3FF;" in src and "_max *= 19200;" in src
+for needle in ("payload[0] = fn;","payload[1] = 0;","payload[2] = setting;","payload[3] = enable_val1 ? 2 : 1;","payload[4] = val;","payload[5] = val1;"):
+    assert needle in src,needle
+assert "of_platform_populate(pdev->dev.of_node, NULL, NULL, &pdev->dev);" in (root/"drivers/clk/qcom/clk-cpu-osm-legacy.c").read_text()
+thermal=root/"drivers/thermal"
+(thermal/"gts4l-lmh-protocol.h").write_text(r'''/* SPDX-License-Identifier: GPL-2.0 */
+#ifndef GTS4L_LMH_PROTOCOL_H
+#define GTS4L_LMH_PROTOCOL_H
+#define GTS4L_LMH_THERMAL 0x54484d4cU
+#define GTS4L_LMH_ENABLE  0x454e424cU
+#define GTS4L_LMH_HIGH    0x48494748U
+#define GTS4L_LMH_LOW     0x4c4f5700U
+#define GTS4L_LMH_ARM     0x41524d00U
+static inline unsigned int gts4l_lmh_decode(unsigned int raw)
+{
+	return (raw & 0x3ffU) * 19200U;
+}
+static inline unsigned int gts4l_lmh_payload(unsigned int *p,
+	unsigned int algorithm, unsigned int setting, unsigned int value,
+	unsigned int second, int two)
+{
+	p[0] = algorithm;
+	p[1] = 0;
+	p[2] = setting;
+	p[3] = two ? 2 : 1;
+	p[4] = value;
+	p[5] = two ? second : 0;
+	return two ? 6 : 5;
+}
+#endif
+''')
+(thermal/"gts4l-lmh-observer.c").write_text(r'''// SPDX-License-Identifier: GPL-2.0
+/*
+ * Samsung MSM8998 LMH observation trial. No firmware programming,
+ * IRQ ownership, interrupt clears or scheduler frequency votes.
+ * The OSM parent populates these original child devices.
+ */
+#include <linux/cpu.h>
+#include <linux/device.h>
+#include <linux/err.h>
+#include <linux/io.h>
+#include <linux/module.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/sysfs.h>
+#include <soc/qcom/scm.h>
+#include "gts4l-lmh-protocol.h"
+
+struct gts4l_lmh {
+	void __iomem *request;
+	u32 cluster;
+	int scm_available;
+};
+
+static ssize_t request_raw_show(struct device *dev,
+	struct device_attribute *attr, char *buf)
+{
+	struct gts4l_lmh *lmh = dev_get_drvdata(dev);
+
+	return scnprintf(buf, PAGE_SIZE, "0x%08x\n",
+			 readl_relaxed(lmh->request));
+}
+static DEVICE_ATTR_RO(request_raw);
+
+static ssize_t requested_limit_khz_show(struct device *dev,
+	struct device_attribute *attr, char *buf)
+{
+	struct gts4l_lmh *lmh = dev_get_drvdata(dev);
+	unsigned int khz = gts4l_lmh_decode(readl_relaxed(lmh->request));
+
+	/* Zero is not a validated operating-frequency limit. */
+	if (!khz)
+		return -ENODATA;
+	return scnprintf(buf, PAGE_SIZE, "%u\n", khz);
+}
+static DEVICE_ATTR_RO(requested_limit_khz);
+
+static ssize_t scm_command_available_show(struct device *dev,
+	struct device_attribute *attr, char *buf)
+{
+	struct gts4l_lmh *lmh = dev_get_drvdata(dev);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", lmh->scm_available);
+}
+static DEVICE_ATTR_RO(scm_command_available);
+
+static struct attribute *gts4l_lmh_attrs[] = {
+	&dev_attr_request_raw.attr,
+	&dev_attr_requested_limit_khz.attr,
+	&dev_attr_scm_command_available.attr,
+	NULL,
+};
+static const struct attribute_group gts4l_lmh_group = {
+	.attrs = gts4l_lmh_attrs,
+};
+
+static int gts4l_lmh_probe(struct platform_device *pdev)
+{
+	struct device_node *np = pdev->dev.of_node;
+	struct gts4l_lmh *lmh;
+	u32 cluster, addr, high, arm, irq_clear;
+	int cpu, count = 0;
+
+	if (!of_property_read_bool(np, "samsung,gts4l-lmh-observe"))
+		return -ENODEV;
+	if (of_property_read_u32(np, "samsung,cluster", &cluster) ||
+	    cluster > 1 ||
+	    of_property_read_u32(np, "samsung,request-register", &addr) ||
+	    addr != (cluster ? 0x179c3b04 : 0x179c1b04) ||
+	    of_property_read_u32(np, "samsung,irq-clear-register", &irq_clear) ||
+	    irq_clear != (cluster ? 0x179cc808 : 0x179ce808) ||
+	    of_property_read_u32(np, "ss,high-thresh", &high) ||
+	    high != 85000 ||
+	    of_property_read_u32(np, "samsung,arm-threshold", &arm) ||
+	    arm != 65000)
+		return -EINVAL;
+	for_each_possible_cpu(cpu) {
+		struct device_node *cn = of_get_cpu_node(cpu, NULL);
+		struct device_node *ref;
+
+		if (!cn)
+			return -EINVAL;
+		ref = of_parse_phandle(cn, "qcom,lmh-dcvs", 0);
+		of_node_put(cn);
+		if (ref == np)
+			count++;
+		of_node_put(ref);
+	}
+	if (count != 4)
+		return -EINVAL;
+	lmh = devm_kzalloc(&pdev->dev, sizeof(*lmh), GFP_KERNEL);
+	if (!lmh)
+		return -ENOMEM;
+	lmh->cluster = cluster;
+	/* This register is within the OSM parent's region; do not claim
+	 * the overlapping range as an independent exclusive resource. */
+	lmh->request = devm_ioremap(&pdev->dev, addr, sizeof(u32));
+	if (!lmh->request)
+		return -ENOMEM;
+	lmh->scm_available = is_scm_armv8() ?
+		scm_is_call_available(SCM_SVC_LMH, 0x10) : -EOPNOTSUPP;
+	platform_set_drvdata(pdev, lmh);
+	dev_info(&pdev->dev, "LMH cluster %u observation only; SCM availability %d\n",
+		 cluster, lmh->scm_available);
+	return sysfs_create_group(&pdev->dev.kobj, &gts4l_lmh_group);
+}
+
+static int gts4l_lmh_remove(struct platform_device *pdev)
+{
+	sysfs_remove_group(&pdev->dev.kobj, &gts4l_lmh_group);
+	return 0;
+}
+
+static const struct of_device_id gts4l_lmh_match[] = {
+	{ .compatible = "samsung,gts4l-lmh-observer" },
+	{ }
+};
+static struct platform_driver gts4l_lmh_driver = {
+	.probe = gts4l_lmh_probe,
+	.remove = gts4l_lmh_remove,
+	.driver = {
+		.name = "gts4l-lmh-observer",
+		.of_match_table = gts4l_lmh_match,
+	},
+};
+module_platform_driver(gts4l_lmh_driver);
+MODULE_LICENSE("GPL v2");
+''')
+p=thermal/"Makefile"
+assert "gts4l-lmh-observer.o" not in p.read_text()
+p.write_text(p.read_text()+"\nobj-$(CONFIG_SEC_GTS4LWIFI_PROJECT) += gts4l-lmh-observer.o\n")
+(dest/"m14d2c2a-lmh-protocol-test.c").write_text(r'''#include <assert.h>
+#include <stdio.h>
+#include "gts4l-lmh-protocol.h"
+int main(void)
+{
+	unsigned int p[6];
+	assert(gts4l_lmh_decode(0)==0);
+	assert(gts4l_lmh_decode(1)==19200);
+	assert(gts4l_lmh_decode(0xfffffc41U)==1248000);
+	assert(gts4l_lmh_decode(0x3ff)==19641600);
+	assert(gts4l_lmh_payload(p,GTS4L_LMH_THERMAL,GTS4L_LMH_ENABLE,1,0,0)==5 && p[0]==0x54484d4c && p[1]==0 && p[2]==0x454e424c && p[3]==1 && p[4]==1);
+	assert(gts4l_lmh_payload(p,GTS4L_LMH_THERMAL,GTS4L_LMH_HIGH,85000,0,0)==5 && p[2]==0x48494748 && p[4]==85000);
+	assert(gts4l_lmh_payload(p,GTS4L_LMH_THERMAL,GTS4L_LMH_LOW,84500,0,0)==5 && p[2]==0x4c4f5700 && p[4]==84500);
+	assert(gts4l_lmh_payload(p,GTS4L_LMH_THERMAL,GTS4L_LMH_ARM,65000,0,0)==5 && p[2]==0x41524d00 && p[4]==65000);
+	assert(gts4l_lmh_payload(p,GTS4L_LMH_THERMAL,GTS4L_LMH_HIGH,85000,123,1)==6 && p[3]==2 && p[5]==123);
+	puts("M14d2c2a LMH protocol: 9/9 host cases passed");
+	return 0;
+}
+''')
+print("M14d2c2a original LMH protocol verified; read-only observer generated")
+PY
+cc -Wall -Wextra -Werror -I"$donor/drivers/thermal" "$dest/m14d2c2a-lmh-protocol-test.c" -o "$dest/m14d2c2a-lmh-protocol-test"
+"$dest/m14d2c2a-lmh-protocol-test" | tee "$dest/m14d2c2a-lmh-protocol-test.log"
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
 config SEC_GTS4LWIFI_PROJECT
@@ -3543,7 +3748,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14d2c1"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14d2c2a"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -4631,6 +4836,28 @@ for dtb in sorted(dest.glob("*.dtb")):
         subprocess.run(["dtc","-I","dts","-O","dtb","-o",str(dtb),str(target)],stderr=err,check=True)
     assert parse(dtb)==final14d2c1,(dtb,"M14d2c1 DT roundtrip changed properties")
     print("M14d2c1",dtb.name,"8 LMH CPU references; 85C high/65C arm; 20 guarded secure reset zones")
+    # Bind only the observer to the existing OSM child nodes. The old
+    # compatible is replaced to avoid an unintended donor driver binding.
+    for p,v in lmhs:
+        idx=cells(v["interrupts"])[1]-37
+        put(p,"compatible","samsung,gts4l-lmh-observer",typ="s")
+        put(p,"samsung,gts4l-lmh-observe")
+        put(p,"samsung,cluster",idx)
+        put(p,"samsung,request-register",[0x179c1b04,0x179c3b04][idx])
+        put(p,"samsung,irq-clear-register",[0x179ce808,0x179cc808][idx])
+        put(p,"samsung,arm-threshold",65000)
+    final14d2c2a=parse(dtb)
+    assert set(final14d2c2a)==set(final14d2c1)
+    lmhp={p for p,v in lmhs}
+    assert all(final14d2c2a[p]==v for p,v in final14d2c1.items() if p not in lmhp)
+    for p,v in lmhs:
+        w=final14d2c2a[p]
+        assert {k:x for k,x in w.items() if not k.startswith("samsung,") and k!="compatible"}=={k:x for k,x in v.items() if k!="compatible"}
+    with (dest/(dtb.stem+".m14d2c2a.dtc.log")).open("w") as err:
+        subprocess.run(["dtc","-I","dtb","-O","dts","-o",str(target),str(dtb)],stderr=err,check=True)
+        subprocess.run(["dtc","-I","dts","-O","dtb","-o",str(dtb),str(target)],stderr=err,check=True)
+    assert parse(dtb)==final14d2c2a,(dtb,"M14d2c2a DT roundtrip changed properties")
+    print("M14d2c2a",dtb.name,"2 original LMH cluster observers; no firmware writes or IRQ claims")
     print("M11",dtb.name,"redirects",len(m11changes),"unmapped activated-provider references",len(m11unmapped),"active",sum(x[3].startswith("ACTIVE") for x in m11unmapped))
 
     report.extend((dtb.name,*x) for x in changes)
@@ -4696,6 +4923,9 @@ EOF
 cat > "$dest/M14D2C1-BOOT-GATE.txt" <<'EOF'
 NOT FLASHABLE. Secure reset trial uses original SCM service 1 command 8 only for the 20 audited TSENS names, the original 115C critical threshold, a fresh confirmed critical reading, ARMv8 SCM, secure-device state and positive firmware command availability. Native emergency fallback scheduled before invocation; any return continues native orderly shutdown. 1000ms fallback is an unprofiled trial choice, not an original Samsung delay. No secure reset has been executed or tested. Samsung reset counters and debug upload bookkeeping not restored. LMH audit preserves both cluster thresholds 85C high/65C arm, interrupt and register mappings; no new LMH writes or donor ranges activated. Runtime arbitration, PMIC alarms, ADC-TM and other prior blockers remain. Do not boot.
 EOF
+cat > "$dest/M14D2C2A-BOOT-GATE.txt" <<'EOF'
+NOT FLASHABLE. Original LMH command payload and request decoding tested; two board-specific read-only observers bind through original OSM child topology and expose raw register, decoded requested limit and SCM command availability. Observer changes no hardware mitigation registers, issues no LMH write commands, owns no IRQ and makes no scheduler vote. Original LMH 85C high, 84.5C low and 65C arm, 10ms poll and IRQ clear protocol retained as audited requirements; actual algorithm enable, interrupt handling, REL/CRNT and scheduler integration remain incomplete. No LMH hardware protection claim. All previous boot blockers remain. Do not boot.
+EOF
 # Refresh source manifest to include the actual activated DTS files.
 git add -A
 git diff --cached --stat > "$dest/source-diff-stat.txt"
@@ -4745,6 +4975,9 @@ printf 'M13c.2 section mismatch gate PASSED\n'
 # Validate the independently rebuilt binary and its embedded config.
 "${CROSS_COMPILE}readelf" -h "$out/vmlinux" > "$dest/m7-elf-header.txt"
 "${CROSS_COMPILE}nm" --defined-only "$out/vmlinux" > "$dest/m7-linked-symbols.txt"
+test -s "$out/drivers/thermal/gts4l-lmh-observer.o"
+grep -Eq '[[:space:]]gts4l_lmh_probe$' "$dest/m7-linked-symbols.txt"
+printf 'M14d2c2a native LMH observer linked\n'
 grep -Fxq 'CONFIG_QCOM_SCM=y' "$out/.config"
 grep -Fxq 'CONFIG_THERMAL_EMERGENCY_POWEROFF_DELAY_MS=1000' "$out/.config"
 for sym in scm_call2_atomic scm_is_call_available scm_is_secure_device; do grep -Eq "[[:space:]]${sym}$" "$dest/m7-linked-symbols.txt"; done
@@ -4821,5 +5054,5 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M14d2c1.
+# No AK3 installer or boot image is produced at M14d2c2a.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
