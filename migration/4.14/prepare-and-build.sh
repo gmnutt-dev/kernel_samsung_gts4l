@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M14d3c\nstatus=VPH voltage measurement and ICNSS optional feature audit, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M15a\nstatus=Native donor memory and Android infrastructure provenance audit, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -6249,7 +6249,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14d3c"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m15a"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -6263,6 +6263,103 @@ make O="$out" HOSTCC="gcc -fcommon" olddefconfig
 # Publish requested configuration separately, before any compiler normalization.
 cp "$out/.config" "$dest/requested-kernel.config"
 cp "$out/.config" "$dest/kernel.config"
+# M15a: preserve the pinned donor's native memory and Android infrastructure.
+# Audit source provenance and configuration only; do not import experimental
+# Samsung 4.4 or newer-kernel memory, capability, or scheduler algorithms.
+python3 - "$donor" "$samsung" "$dest" <<'PY'
+from pathlib import Path
+import csv,re,sys,subprocess
+root,old,dest=map(Path,sys.argv[1:])
+def git(*args):
+    return subprocess.check_output(["git","-C",str(root),*args],text=True)
+def config(p):
+    d={}
+    for line in p.read_text(errors="replace").splitlines():
+        m=re.fullmatch(r"CONFIG_(\w+)=(.*)",line)
+        if m: d[m[1]]=m[2]
+        m=re.fullmatch(r"# CONFIG_(\w+) is not set",line)
+        if m: d[m[1]]="n"
+    return d
+def tsv(name,header,rows):
+    with (dest/name).open("w") as f:
+        w=csv.writer(f,delimiter="\t",lineterminator="\n")
+        w.writerow(header)
+        w.writerows(rows)
+# git add -A was executed immediately before Kconfig. Include both index and
+# worktree changes and any newly created source files, not just staged ones.
+protected=["mm","drivers/block/zram","include/linux/zsmalloc.h",
+           "include/linux/zpool.h","include/linux/swap.h","include/linux/mmzone.h",
+           "include/uapi/linux/capability.h","include/linux/capability.h",
+           "kernel/capability.c","security/commoncap.c",
+           "kernel/sched/psi.c","include/linux/psi.h","include/linux/psi_types.h",
+           "drivers/android","fs/proc/task_mmu.c"]
+changed=git("diff","--name-status","HEAD","--",*protected)
+untracked=git("ls-files","--others","--exclude-standard","--",*protected)
+(dest/"m15a-protected-source-diff.txt").write_text(changed+untracked)
+assert not changed and not untracked,("native infrastructure source changed",changed,untracked)
+# Audit scheduler changes separately. M1 moves a donor IRQ helper block
+# outside the WALT conditional, a compile compatibility fix, not tuning.
+sched=git("diff","--name-status","HEAD","--","kernel/sched")
+(dest/"m15a-scheduler-source-diff.txt").write_text(
+    git("diff","HEAD","--","kernel/sched"))
+assert all(line.split("\t")[-1]=="kernel/sched/sched.h"
+           for line in sched.splitlines()),("unexpected scheduler modification",sched)
+terms={
+ "include/uapi/linux/capability.h":["CAP_LAST_CAP","CAP_AUDIT_READ","CAP_PERFMON","CAP_BPF","CAP_CHECKPOINT_RESTORE"],
+ "drivers/block/zram/zcomp.c":['"lzo"','"lzo-rle"','"lz4"','"lz4hc"','"deflate"','"842"','"zstd"'],
+ "drivers/block/zram/Kconfig":["config ZRAM","config ZRAM_DEDUP","config ZRAM_WRITEBACK"],
+ "mm/zsmalloc.c":["zs_compact(","zs_shrinker","migrate_zspage","zs_pool_stats"],
+ "mm/workingset.c":["workingset_refault(","WORKINGSET_ANON","workingset_activation("],
+ "mm/vmscan.c":["vm_swappiness =","DIRECT_RECLAIM_FILE_PAGES_ONLY","snapshot_refaults","WORKINGSET_ACTIVATE","kswapd"],
+ "mm/Kconfig":["config BALANCE_ANON_FILE_RECLAIM","config PROCESS_RECLAIM","config ZSWAP","config ZSMALLOC"],
+ "kernel/sched/psi.c":["psi_trigger_create(","psi_poll_work("],
+ "drivers/android/Kconfig":["config ANDROID_BINDERFS","config ANDROID_BINDER_IPC"],
+ "mm/memcontrol.c":['"memory.reclaim"','"memory.high"','"memory_files"','"swap.max"'],
+}
+rows=[]
+for rel,needles in terms.items():
+    for term in needles:
+        for label,tree in (("Samsung_4.4",old),("donor_4.14",root)):
+            p=tree/rel
+            matches=[str(i)+":"+line.strip() for i,line in enumerate(p.read_text(errors="replace").splitlines(),1) if term in line] if p.exists() else []
+            rows.append((label,rel,term,len(matches),"; ".join(matches[:6])))
+tsv("m15a-native-source-inventory.tsv",["tree","source","term","match_count","evidence"],rows)
+# Compare actual resolved migration config with original Samsung config
+# and the donor's tracked ARM64 defconfigs; do not assume a donor profile.
+opts=["SWAP","ZRAM","ZRAM_DEDUP","ZRAM_WRITEBACK","ZSMALLOC","ZSMALLOC_STAT",
+      "ZPOOL","ZSWAP","VNSWAP","CRYPTO_LZO","CRYPTO_LZ4","CRYPTO_LZ4HC","CRYPTO_ZSTD","CRYPTO_DEFLATE",
+      "MEMCG","MEMCG_SWAP","MEMCG_SWAP_ENABLED","CGROUPS","CGROUP_BPF","PSI","PSI_DEFAULT_DISABLED",
+      "COMPACTION","MIGRATION","TRANSPARENT_HUGEPAGE","BALANCE_ANON_FILE_RECLAIM","PROCESS_RECLAIM",
+      "DIRECT_RECLAIM_FILE_PAGES_ONLY","ANDROID_LOW_MEMORY_KILLER","ANDROID_LOW_MEMORY_KILLER_TNG",
+      "ANDROID_BINDER_IPC","ANDROID_BINDERFS","ANDROID_BINDER_DEVICES","ASHMEM","MEMFD_CREATE",
+      "BPF","BPF_SYSCALL","BPF_JIT","SECCOMP","SECCOMP_FILTER","CHECKPOINT_RESTORE",
+      "SCHED_WALT","SCHED_TUNE","SCHED_AUTOGROUP","COMPAT","COMPAT_VDSO"]
+profiles=[("Samsung_4.4",config(old/"arch/arm64/configs/gts4lwifi_defconfig")),
+          ("migration_resolved",config(dest/"kernel.config"))]
+for path in git("ls-tree","-r","--name-only","HEAD","arch/arm64/configs").splitlines():
+    if path.endswith("defconfig") and re.search(r"oneplus|cheese|dumpling|msm8998|msm-perf",path,re.I):
+        profiles.append((path,config(root/path)))
+tsv("m15a-config-profiles.tsv",["option"]+[name for name,_ in profiles],
+    ([k]+[values.get(k,"not explicitly set") for _,values in profiles] for k in opts))
+cap=(root/"include/uapi/linux/capability.h").read_text()
+m=re.search(r"^#define\s+CAP_LAST_CAP\s+(\w+)",cap,re.M)
+assert m
+value=m[1]
+if not value.isdigit():
+    n=re.search(r"^#define\s+"+re.escape(value)+r"\s+(\d+)",cap,re.M)
+    assert n
+    value=n[1]
+(dest/"m15a-capability-ceiling.txt").write_text("CAP_LAST_CAP="+value+"\nNo capability backport applied.\n")
+(dest/"M15A-NATIVE-BASELINE.txt").write_text(
+    "NOT FLASHABLE. Native means the exact pinned CAF/OpenELA donor, not pristine upstream Linux.\n"
+    "No custom MM, reclaim, zram, zsmalloc, PSI, Binder or capability source changes.\n"
+    "Existing M1 scheduler header build compatibility edit is separately reported.\n"
+    "Resolved configuration retained unchanged apart from release suffix; original Samsung defconfig seed remains.\n"
+    "ZRAM enabled and ZSWAP/VNSWAP disabled as in previous migration baseline; no tuning changes made here.\n"
+    "Missing Android ABI features require concrete userspace evidence before consideration; do not fake CAP_LAST_CAP.\n"
+    "Source/config evidence does not establish hardware operation, Android boot compatibility or memory performance.\n")
+print("M15a donor source provenance gate PASSED; CAP_LAST_CAP="+value+"; native configuration audit emitted")
+PY
 # Record every original enabled setting that was not preserved.
 # This includes legitimate removals/renames and unported drivers.
 grep -E '^CONFIG_[A-Za-z0-9_]+=(y|m)$' "$samsung/arch/arm64/configs/gts4lwifi_defconfig" | sort > "$dest/samsung-enabled.txt"
@@ -7713,5 +7810,5 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M14d3c.
+# No AK3 installer or boot image is produced at M15a.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
