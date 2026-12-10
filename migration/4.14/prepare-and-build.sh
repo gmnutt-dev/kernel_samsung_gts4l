@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M4: reproducible Samsung hardware graft onto the OnePlus CAF 4.14 kernel.
+# M5: reproducible Samsung hardware graft onto the OnePlus CAF 4.14 kernel.
 # Never flash this integration trial: compiling is not proof of board compatibility.
 set -euo pipefail
 dest="$(realpath "$1")"
@@ -627,6 +627,39 @@ s = s[:a] + """bool sales_code_is(char *str)
 """ + s[b:]
 p.write_text(s)
 PY
+# M5: use the original Samsung factory-command legacy class path.
+# The source has two variants, but CONFIG_SEC_SYSFS selects names from a
+# different Samsung class implementation that is not used by our 4.14 graft.
+# Preserve /sys/class/sec/{tsp,sec_touchkey,sec_epen} and the original devt
+# assignments rather than introducing another class or fake API.
+python3 - "$donor" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1]) / "drivers/input/sec_cmd.c"
+s = p.read_text()
+old = '#include <linux/input/sec_cmd.h>'
+assert s.count(old) == 1
+s = s.replace(old, old + '\n#include <linux/sec_class.h>')
+old = """#ifdef CONFIG_SEC_SYSFS
+	data->fac_dev = sec_device_create(data, dev_name);
+#else
+	data->fac_dev = device_create(sec_class, NULL, devt, data, dev_name);
+#endif"""
+assert s.count(old) == 1
+s = s.replace(old, """	if (IS_ERR_OR_NULL(sec_class)) {
+		data->fac_dev = ERR_PTR(-ENODEV);
+	} else {
+		data->fac_dev = device_create(sec_class, NULL, devt, data, "%s", dev_name);
+	}""")
+old = """#ifdef CONFIG_SEC_SYSFS
+	sec_device_destroy(data->fac_dev->devt);
+#else
+	device_destroy(sec_class, devt);
+#endif"""
+assert s.count(old) == 2
+s = s.replace(old, "\tdevice_destroy(sec_class, devt);")
+p.write_text(s)
+PY
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
 config SEC_GTS4LWIFI_PROJECT
@@ -734,7 +767,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m4"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m5"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -786,5 +819,5 @@ fi
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M4.
+# No AK3 installer or boot image is produced at M5.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config > SHA256SUMS)
