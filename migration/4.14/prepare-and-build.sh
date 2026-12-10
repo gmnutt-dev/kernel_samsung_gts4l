@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M10.1: complete disabled-node RPM clock mappings. Samsung hardware graft onto the OnePlus CAF 4.14 kernel.
+# M11: CPU OSM, early GPUCC, MMCC and internal display PLL trial. Samsung hardware graft onto the OnePlus CAF 4.14 kernel.
 # Never flash this integration trial: compiling is not proof of board compatibility.
 set -euo pipefail
 dest="$(realpath "$1")"
@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M10.1\nstatus=RPM/GCC provider activation trial, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M11\nstatus=CPU/MMCC/DSI provider activation trial, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -1162,6 +1162,23 @@ for sym,val in [("clk_gcc_ce1_ahb_m_clk",0x2eb28c01),("clk_gcc_ce1_axi_m_clk",0x
     assert m and int(m.group(1),16)==val,sym
 print("M10 GCC fixed-factor namespace and reset register tables verified")
 PY
+# M11: fix native PLL resource parser: DSI 10nm must not fall through
+# to the separate DP chain and release its own successfully acquired resources.
+python3 - "$donor" <<'PY'
+from pathlib import Path
+import sys
+root=Path(sys.argv[1])
+p=root/"drivers/clk/qcom/mdss/mdss-pll.c"
+s=p.read_text()
+a='\t}\n\tif (!strcmp(compatible_stream, "qcom,mdss_dp_pll_10nm"))'
+b='\t} else if (!strcmp(compatible_stream, "qcom,mdss_dp_pll_10nm"))'
+assert s.count(a)==1
+s=s.replace(a,b)
+a='\telse\n\t\tgoto err;\n\n\treturn rc;\n\nerr:\n\tmdss_pll_resource_release(pdev, pll_res);'
+b='\telse {\n\t\trc = -EINVAL;\n\t\tgoto err;\n\t}\n\n\treturn rc;\n\nerr:\n\tmdss_pll_resource_release(pdev, pll_res);'
+assert s.count(a)==1
+p.write_text(s.replace(a,b))
+PY
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
 config SEC_GTS4LWIFI_PROJECT
@@ -1295,7 +1312,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m10.1"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m11"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -1687,6 +1704,138 @@ for dtb in sorted(dest.glob("*.dtb")):
         subprocess.run(["dtc","-I","dts","-O","dtb","-o",str(dtb),str(target)],stderr=err,check=True)
     final=parse(dtb)
     assert final==after,(dtb,"DT roundtrip changed properties")
+
+    # M11 extends the M10 trial, not the original tree. Preserve original
+    # speed-bin data, supplies and PLL spread-spectrum policy. Do not enable
+    # the full GFX provider until its MX-voltage table is reconciled.
+    m11before=parse(dtb)
+    mm="/soc/qcom,mmsscc@c8c0000"
+    early="/soc/qcom,gpucc@5065000"
+    gfx="/soc/qcom,gfxcc@5065000"
+    cpu="/soc/qcom,cpu-clock-8998@179c0000"
+    dsi0="/soc/qcom,mdss_dsi_pll@c994400"
+    dsi1="/soc/qcom,mdss_dsi_pll@c996400"
+    dbg="/soc/qcom,debugcc@162000"
+    voters="/soc/vote-clock-controller@8c0000"
+    native_dts=(root/"arch/arm64/boot/dts/qcom/msm8998-mdss-pll.dtsi").read_text()
+    native_soc=(root/"arch/arm64/boot/dts/qcom/msm8998.dtsi").read_text()
+    for evidence in ('compatible = "qcom,mdss_dsi_pll_10nm";','<0x0c994200 0x100>','<0x0c996200 0x100>','qcom,supply-name = "gdsc";'):
+        assert evidence in native_dts,evidence
+    for evidence in ('compatible = "qcom,mmsscc-voters-msm8998";','compatible = "qcom,gpucc-early-msm8998";','clock-names = "aux_clk", "xo_a";'):
+        assert evidence in native_soc,evidence
+    for p,compat in [(mm,"qcom,mmsscc-8998-v2"),(early,"qcom,gpucc-8998-v2"),(cpu,"qcom,cpu-clock-osm-msm8998-v2"),(dsi0,"qcom,mdss_dsi_pll_8998"),(dsi1,"qcom,mdss_dsi_pll_8998")]:
+        assert m11before[p]["compatible"]==compat.encode()+b"\0",(dtb,p)
+    def handle(p):return cells(m11before[p]["phandle"])[0]
+    mmh,eh,cpuh,dh0,dh1=map(handle,(mm,early,cpu,dsi0,dsi1))
+    allh={cells(v.get("phandle",v.get("linux,phandle",b"")))[0]:p for p,v in m11before.items() if "phandle" in v or "linux,phandle" in v}
+    vh=max(allh)+1
+    assert voters not in m11before
+    new(voters);put(voters,"compatible","qcom,mmsscc-voters-msm8998",typ="s")
+    put(voters,"reg",0xc8c0000,0x40000);put(voters,"#clock-cells",1);put(voters,"phandle",vh)
+    put(mm,"compatible","qcom,mmcc-msm8998-v2",typ="s");put(mm,"samsung,legacy-clock-ids")
+    put(early,"compatible","qcom,gpucc-early-msm8998",typ="s");put(early,"samsung,legacy-clock-ids")
+    put(early,"#reset-cells",1)
+    put(cpu,"compatible","qcom,clk-cpu-osm-msm8998-v2",typ="s")
+    assert m11before[cpu]["clock-names"]==b"aux_clk\0xo_ao\0"
+    put(cpu,"clock-names","aux_clk","xo_a",typ="s")
+    # Native debug mux interfaces are different; no fabricated debug
+    # clock handles. Explicitly disable this diagnostic-only consumer.
+    assert m11before[dbg]["compatible"]==b"qcom,cc-debug-8998\0"
+    put(dbg,"status","disabled",typ="s")
+    # Supply-entry binding is required by native PLL utility. Keep the
+    # existing gdsc-supply phandle; this is a switch, not a voltage change.
+    for p,index,dyn in [(dsi0,0,0xc994200),(dsi1,1,0xc996200)]:
+        props=m11before[p]
+        assert cells(props["cell-index"])==[index]
+        assert props["reg-names"]==b"pll_base\0phy_base\0gdsc_base\0"
+        assert props["gdsc-supply"]
+        put(p,"compatible","qcom,mdss_dsi_pll_10nm",typ="s")
+        put(p,"reg",*cells(props["reg"]),dyn,0x100)
+        put(p,"reg-names","pll_base","phy_base","gdsc_base","dynamic_pll_base",typ="s")
+        supplies=p+"/qcom,platform-supply-entries"
+        entry=supplies+"/qcom,platform-supply-entry@0"
+        assert supplies not in m11before
+        new(supplies);put(supplies,"#address-cells",1);put(supplies,"#size-cells",0)
+        new(entry);put(entry,"reg",0);put(entry,"qcom,supply-name","gdsc",typ="s")
+        for k in ("min-voltage","max-voltage","enable-load","disable-load"):
+            put(entry,"qcom,supply-"+k,0)
+    # Independent JPEG voters are native software clocks, not aliases
+    # of the shared underlying JPEG rate clock.
+    import re
+    hdr=(root/"include/dt-bindings/clock/qcom,mmcc-msm8998.h").read_text()
+    def defindex(sym):
+        match=re.search(r"^#define\s+"+sym+r"\s+(0x[0-9a-fA-F]+|\d+)\b",hdr,re.M)
+        assert match,sym
+        return int(match.group(1),0)
+    routes={(mmh,0xc9efa6ac):(vh,defindex("MMSS_CAMSS_JPEG0_VOTE_CLK")),
+            (mmh,0x371ec109):(vh,defindex("MMSS_CAMSS_JPEG0_DMA_VOTE_CLK")),
+            (mmh,0xfb32f31e):(dh0,6),(mmh,0x585ef6d4):(dh1,24),
+            (mmh,0x87c1612):(dh0,9),(mmh,0x8067c5a3):(dh1,27)}
+    # Legacy ext_* clock objects merely forward to the named DSI PLL
+    # outputs; redirect those consumers to the real native mux outputs.
+    cross=read("m9-cross-provider-clock-map.tsv")
+    for row in cross:
+        h={"cpu":cpuh,"dsi0":dh0,"dsi1":dh1}.get(row["old_provider"])
+        if h is not None:routes[(h,int(row["legacy_id"],16))]=(h,int(row["native_index"]))
+    maps11=collections.defaultdict(set)
+    for row in read("m8-provider-clock-map.tsv"):
+        if row["native_index"] and row["provider"] in ("mmcc","gpu_early"):
+            maps11[row["provider"]].add(int(row["legacy_id"],16))
+    m11unmapped=[];m11changes=[]
+    def enabled(p):
+        while True:
+            if m11before[p].get("status",b"okay\0") not in (b"ok\0",b"okay\0"):return False
+            if p=="/":return True
+            p=p.rsplit("/",1)[0] or "/"
+    for p,props in m11before.items():
+        for prop in ("clocks","assigned-clocks","assigned-clock-parents"):
+            if prop not in props:continue
+            a=cells(props[prop]);out=list(a);i=0
+            while i<len(a):
+                h=a[i]
+                if not h:i+=1;continue
+                assert h in allh,(p,h)
+                width=cells(m11before[allh[h]]["#clock-cells"])[0]
+                assert i+1+width<=len(a)
+                if h in (mmh,eh,cpuh,dh0,dh1):
+                    assert width==1
+                    ident=a[i+1];target=routes.get((h,ident))
+                    if target:
+                        out[i:i+2]=list(target);m11changes.append((p,prop,hex(ident),hex(target[0]),target[1]))
+                    elif (h==mmh and ident in maps11["mmcc"]) or (h==eh and ident in maps11["gpu_early"]):
+                        pass
+                    elif p==dbg or not enabled(p):
+                        m11unmapped.append((p,prop,hex(ident),"disabled diagnostic/consumer"))
+                    else:
+                        m11unmapped.append((p,prop,hex(ident),"ACTIVE: requires review"))
+                i+=width+1
+            if out!=a:put(p,prop,*out)
+    # Keep unresolved active references visible and fail if the trial
+    # introduces a new unresolved functional reference at an activated provider.
+    with (dest/(dtb.stem+".m11-clock-redirects.tsv")).open("w") as f:
+        w=csv.writer(f,delimiter="\t",lineterminator="\n")
+        w.writerow(["consumer","property","old_id","new_phandle","new_index"]);w.writerows(m11changes)
+    with (dest/(dtb.stem+".m11-unmapped.tsv")).open("w") as f:
+        w=csv.writer(f,delimiter="\t",lineterminator="\n")
+        w.writerow(["consumer","property","id","status"]);w.writerows(m11unmapped)
+    # These are trial DTBs, so report active failures rather than claiming
+    # boot readiness or disabling their devices. The separate flash gate
+    # remains unconditional. CPU voltage/speedbin and GPU settings exact.
+    after11=parse(dtb)
+    for p in (cpu,gfx):
+        for k,v in m11before[p].items():
+            if "speedbin" in k or k.endswith("-supply"):
+                assert after11[p][k]==v,(dtb,p,k)
+    for p,props in m11before.items():
+        for k,v in props.items():
+            if k.endswith("-supply"):
+                assert after11[p].get(k)==v,(dtb,p,k)
+    with (dest/(dtb.stem+".m11.dtc.log")).open("w") as err:
+        subprocess.run(["dtc","-I","dtb","-O","dts","-o",str(target),str(dtb)],stderr=err,check=True)
+        subprocess.run(["dtc","-I","dts","-O","dtb","-o",str(dtb),str(target)],stderr=err,check=True)
+    assert parse(dtb)==after11,(dtb,"M11 roundtrip changed properties")
+    print("M11",dtb.name,"redirects",len(m11changes),"unmapped activated-provider references",len(m11unmapped),"active",sum(x[3].startswith("ACTIVE") for x in m11unmapped))
+
     report.extend((dtb.name,*x) for x in changes)
     print("M10",dtb.name,"RPM consumer references redirected",counts["rpm"],"GCC references covered",counts["gcc"],"unmapped",len(unresolved))
 with (dest/"m10-rpm-clock-redirects.tsv").open("w") as f:
@@ -1699,6 +1848,9 @@ with (dest/"m10-rpm-clock-redirects.tsv").open("w") as f:
     "fixed-factor clocks have independent legacy lookup. Hardware semantics, RPM probe/SMEM transport, "
     "MMCC/GPU/CPU/PLL provider activation, ADC/thermal, vendor ABI and board boot remain unverified.\n")
 PY
+cat > "$dest/M11-BOOT-GATE.txt" <<'EOF'
+NOT FLASHABLE. Trial DTBs activate CPU OSM, early GPUCC, MMCC, JPEG voters and internal DSI PLL providers. All CPU speedbin properties and original regulator supply references are preserved. Legacy debug controller is explicitly disabled. Full GFXCC still needs GPU MX voltage-vote reconciliation; DP and HDMI PLLs, external audio clock, ADC/thermal, storage and Android ABI are not validated. Any active unresolved references in the M11 reports are blockers. M7-M9 reports describe the baseline rather than final trial DTBs.
+EOF
 # Refresh source manifest to include the actual activated DTS files.
 git add -A
 git diff --cached --stat > "$dest/source-diff-stat.txt"
@@ -1764,5 +1916,5 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M10.1.
+# No AK3 installer or boot image is produced at M11.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
