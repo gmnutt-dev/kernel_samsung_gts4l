@@ -52,6 +52,32 @@
 
 #define BUF_POOL_SIZE 32
 
+/* Count descriptor lifetimes, not unique physical RAM. */
+static atomic64_t stage8h_overlay_live = ATOMIC64_INIT(0);
+static atomic64_t stage8h_overlay_allocs = ATOMIC64_INIT(0);
+static atomic64_t stage8h_overlay_frees = ATOMIC64_INIT(0);
+static atomic64_t stage8h_overlay_deferred = ATOMIC64_INIT(0);
+static atomic64_t stage8h_overlay_purged = ATOMIC64_INIT(0);
+static atomic64_t stage8h_overlay_wait_failures = ATOMIC64_INIT(0);
+static atomic64_t stage8h_overlay_recovery_failures = ATOMIC64_INIT(0);
+
+static int stage8h_overlay_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE,
+		"overlay_live=%lld overlay_allocs=%lld overlay_frees=%lld overlay_deferred=%lld overlay_purged=%lld overlay_wait_failures=%lld overlay_recovery_failures=%lld\n",
+		(long long)atomic64_read(&stage8h_overlay_live),
+		(long long)atomic64_read(&stage8h_overlay_allocs),
+		(long long)atomic64_read(&stage8h_overlay_frees),
+		(long long)atomic64_read(&stage8h_overlay_deferred),
+		(long long)atomic64_read(&stage8h_overlay_purged),
+		(long long)atomic64_read(&stage8h_overlay_wait_failures),
+		(long long)atomic64_read(&stage8h_overlay_recovery_failures));
+}
+static const struct kernel_param_ops stage8h_overlay_ops = {
+	.get = stage8h_overlay_get,
+};
+module_param_cb(stage8h_overlay_stats, &stage8h_overlay_ops, NULL, 0444);
+
 #define DFPS_DATA_MAX_HFP 8192
 #define DFPS_DATA_MAX_HBP 8192
 #define DFPS_DATA_MAX_HPW 8192
@@ -1208,6 +1234,8 @@ struct mdss_mdp_data *mdss_mdp_overlay_buf_alloc(struct msm_fb_data_type *mfd,
 	buf->state = MDP_BUF_STATE_READY;
 	buf->last_alloc = local_clock();
 	buf->last_pipe = pipe;
+	atomic64_inc(&stage8h_overlay_live);
+	atomic64_inc(&stage8h_overlay_allocs);
 
 	list_move_tail(&buf->buf_list, &mdp5_data->bufs_used);
 	list_add_tail(&buf->pipe_list, &pipe->buf_queue);
@@ -1264,6 +1292,10 @@ void mdss_mdp_overlay_buf_free(struct msm_fb_data_type *mfd,
 	mdss_mdp_data_free(buf, false, DMA_TO_DEVICE);
 
 	buf->last_freed = local_clock();
+	if (buf->state != MDP_BUF_STATE_UNUSED) {
+		atomic64_dec(&stage8h_overlay_live);
+		atomic64_inc(&stage8h_overlay_frees);
+	}
 	buf->state = MDP_BUF_STATE_UNUSED;
 
 	pr_debug("buffer freed: %pK\n", buf);
@@ -1302,8 +1334,10 @@ static void __mdss_mdp_overlay_free_list_purge(struct msm_fb_data_type *mfd)
 
 	pr_debug("purging fb%d free list\n", mfd->index);
 
-	list_for_each_entry_safe(buf, t, &mdp5_data->bufs_freelist, buf_list)
+	list_for_each_entry_safe(buf, t, &mdp5_data->bufs_freelist, buf_list) {
+		atomic64_inc(&stage8h_overlay_purged);
 		mdss_mdp_overlay_buf_free(mfd, buf);
+	}
 }
 
 static void __overlay_pipe_cleanup(struct msm_fb_data_type *mfd,
@@ -1400,8 +1434,10 @@ static void mdss_mdp_overlay_cleanup(struct msm_fb_data_type *mfd,
 	__mdss_mdp_overlay_free_list_purge(mfd);
 
 	list_for_each_entry_safe(buf, tmpbuf, &mdp5_data->bufs_used, buf_list) {
-		if (buf->state == MDP_BUF_STATE_CLEANUP)
+		if (buf->state == MDP_BUF_STATE_CLEANUP) {
+			atomic64_inc(&stage8h_overlay_deferred);
 			list_move(&buf->buf_list, &mdp5_data->bufs_freelist);
+		}
 	}
 
 	list_for_each_entry_safe(pipe, tmp, destroy_pipes, list) {
@@ -1796,8 +1832,10 @@ static void __overlay_kickoff_requeue(struct msm_fb_data_type *mfd)
 {
 	struct mdss_mdp_ctl *ctl = mfd_to_ctl(mfd);
 
-	mdss_mdp_display_commit(ctl, NULL, NULL);
-	mdss_mdp_display_wait4comp(ctl);
+	if (mdss_mdp_display_commit(ctl, NULL, NULL))
+		atomic64_inc(&stage8h_overlay_recovery_failures);
+	if (mdss_mdp_display_wait4comp(ctl))
+		atomic64_inc(&stage8h_overlay_recovery_failures);
 
 	/* unstage any recovery pipes and re-queue used pipes */
 	mdss_mdp_mixer_unstage_all(ctl->mixer_left);
@@ -1805,8 +1843,10 @@ static void __overlay_kickoff_requeue(struct msm_fb_data_type *mfd)
 
 	__overlay_queue_pipes(mfd);
 
-	mdss_mdp_display_commit(ctl, NULL,  NULL);
-	mdss_mdp_display_wait4comp(ctl);
+	if (mdss_mdp_display_commit(ctl, NULL,  NULL))
+		atomic64_inc(&stage8h_overlay_recovery_failures);
+	if (mdss_mdp_display_wait4comp(ctl))
+		atomic64_inc(&stage8h_overlay_recovery_failures);
 }
 
 static int mdss_mdp_commit_cb(enum mdp_commit_stage_type commit_stage,
@@ -2672,6 +2712,8 @@ int mdss_mdp_overlay_kickoff(struct msm_fb_data_type *mfd,
 
 	ATRACE_BEGIN("display_wait4comp");
 	ret = mdss_mdp_display_wait4comp(mdp5_data->ctl);
+	if (ret)
+		atomic64_inc(&stage8h_overlay_wait_failures);
 	ATRACE_END("display_wait4comp");
 	mdss_mdp_splash_cleanup(mfd, true);
 
