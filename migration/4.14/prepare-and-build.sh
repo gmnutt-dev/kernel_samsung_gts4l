@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M15a\nstatus=Native donor memory and Android infrastructure provenance audit, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M15b\nstatus=Native donor production memory configuration alignment, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -6249,7 +6249,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m15a"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m15b"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -6260,6 +6260,106 @@ else
     echo 'compat_vdso=disabled for this trial: ARM32 toolchain unavailable' >> "$dest/manifest.txt"
 fi
 make O="$out" HOSTCC="gcc -fcommon" olddefconfig
+# M15b: resolve the existing donor production memory configuration with
+# the same Kconfig/toolchain, then adopt only the named native options.
+# No code imports or changes to algorithms, thresholds, or Android LMK policy.
+profile_out="$work/m15b-native-profile"
+mkdir -p "$profile_out"
+profile=arch/arm64/configs/msm8998_oneplus_android_defconfig
+git show "HEAD:$profile" | cmp - "$profile"
+make O="$profile_out" HOSTCC="gcc -fcommon" msm8998_oneplus_android_defconfig
+cp "$profile_out/.config" "$dest/m15b-donor-resolved.config"
+cp "$out/.config" "$dest/m15b-before.config"
+python3 - "$donor" "$out" "$dest" <<'PY'
+from pathlib import Path
+import csv,re,subprocess,sys
+root,out,dest=map(Path,sys.argv[1:])
+def config(p):
+    d={}
+    for line in p.read_text().splitlines():
+        m=re.fullmatch(r"CONFIG_(\w+)=(.*)",line)
+        if m: d[m[1]]=m[2]
+        m=re.fullmatch(r"# CONFIG_(\w+) is not set",line)
+        if m: d[m[1]]="n"
+    return d
+native=config(dest/"m15b-donor-resolved.config")
+before=config(dest/"m15b-before.config")
+# These are existing donor options, not a wholesale smartphone defconfig.
+# Keep the same zram diagnostics, codec availability, scheduler settings,
+# THP setting and userspace memory-kill strategy for controlled comparison.
+opts=["SWAP","ZRAM","ZRAM_DEDUP","ZRAM_WRITEBACK","ZPOOL","ZSMALLOC",
+      "MEMCG","MEMCG_SWAP","MEMCG_SWAP_ENABLED","MEMCG_FORCE_USE_VM_SWAPPINESS",
+      "PSI","PSI_DEFAULT_DISABLED","COMPACTION","MIGRATION",
+      "BALANCE_ANON_FILE_RECLAIM","PROCESS_RECLAIM"]
+required=["SWAP","ZRAM","ZRAM_DEDUP","ZSMALLOC","MEMCG","MEMCG_SWAP",
+          "PSI","COMPACTION","MIGRATION","BALANCE_ANON_FILE_RECLAIM"]
+for k in required:
+    assert native.get(k)=="y",(k,native.get(k))
+with (dest/"m15b-config-selection.tsv").open("w") as f:
+    w=csv.writer(f,delimiter="\t",lineterminator="\n")
+    w.writerow(["option","migration_before","donor_resolved","requested"])
+    for k in opts:
+        value=native.get(k)
+        if value not in ("y","m","n"):
+            w.writerow([k,before.get(k,"absent"),value or "absent","unchanged"])
+            continue
+        flag={"y":"--enable","m":"--module","n":"--disable"}[value]
+        if before.get(k)!=value:
+            subprocess.run([str(root/"scripts/config"),"--file",str(out/".config"),flag,k],check=True)
+        w.writerow([k,before.get(k,"absent"),value,value])
+        print("M15b native selection",k,before.get(k,"absent"),"->",value)
+PY
+make O="$out" HOSTCC="gcc -fcommon" olddefconfig
+python3 - "$donor" "$out" "$dest" <<'PY'
+from pathlib import Path
+import csv,re,sys
+root,out,dest=map(Path,sys.argv[1:])
+def config(p):
+    d={}
+    for line in p.read_text().splitlines():
+        m=re.fullmatch(r"CONFIG_(\w+)=(.*)",line)
+        if m: d[m[1]]=m[2]
+        m=re.fullmatch(r"# CONFIG_(\w+) is not set",line)
+        if m: d[m[1]]="n"
+    return d
+before=config(dest/"m15b-before.config")
+after=config(out/".config")
+native=config(dest/"m15b-donor-resolved.config")
+with (dest/"m15b-config-selection.tsv").open() as f:
+    rows=list(csv.DictReader(f,delimiter="\t"))
+for row in rows:
+    if row["requested"]!="unchanged":
+        assert after.get(row["option"])==row["requested"],(row,after.get(row["option"]))
+# Preserve the previous diagnostic, codec, scheduler and userspace LMK policy.
+preserve=["ZSMALLOC_STAT","ZSWAP","VNSWAP","TRANSPARENT_HUGEPAGE",
+          "ANDROID_LOW_MEMORY_KILLER","ANDROID_LOW_MEMORY_KILLER_TNG",
+          "ANDROID_BINDER_IPC","ANDROID_BINDERFS",
+          "SCHED_WALT","SCHED_TUNE","CRYPTO_LZO","CRYPTO_LZ4",
+          "CRYPTO_LZ4HC","CRYPTO_DEFLATE","CRYPTO_ZSTD"]
+for k in preserve:
+    assert before.get(k)==after.get(k),(k,before.get(k),after.get(k))
+changed=[(k,before.get(k,"absent"),after.get(k,"absent"),native.get(k,"absent"))
+         for k in sorted(set(before)|set(after)) if before.get(k)!=after.get(k)]
+with (dest/"m15b-effective-config-diff.tsv").open("w") as f:
+    w=csv.writer(f,delimiter="\t",lineterminator="\n")
+    w.writerow(["option","before","after","donor_resolved"])
+    w.writerows(changed)
+for row in changed:
+    print("M15b effective config change:",*row)
+for k in preserve:
+    print("M15b retained:",k,after.get(k,"absent"),"donor:",native.get(k,"absent"))
+zram=(root/"drivers/block/zram/zram_drv.c").read_text()
+m=re.search(r'default_compressor\s*=\s*"([^"]+)"',zram)
+assert m
+print("M15b native zram default compressor:",m[1])
+(dest/"M15B-NATIVE-CONFIG.txt").write_text(
+    "NOT FLASHABLE. Align named existing memory options to the resolved donor production profile.\n"
+    "No kernel code changes. Preserve previous diagnostics, codec availability, THP, scheduler and Android LMK policy.\n"
+    "Native zram source default compressor: "+m[1]+". Android init may select another supported algorithm.\n"
+    "No imposed zram size, swappiness, writeback device, reclaim thresholds or userspace tuning.\n"
+    "All effective Kconfig changes reported; Android ABI and hardware validation remain outstanding.\n")
+print("M15b resolved native memory configuration gate PASSED; effective changed options:",len(changed))
+PY
 # Publish requested configuration separately, before any compiler normalization.
 cp "$out/.config" "$dest/requested-kernel.config"
 cp "$out/.config" "$dest/kernel.config"
@@ -6354,7 +6454,7 @@ if not value.isdigit():
     "NOT FLASHABLE. Native means the exact pinned CAF/OpenELA donor, not pristine upstream Linux.\n"
     "No custom MM, reclaim, zram, zsmalloc, PSI, Binder or capability source changes.\n"
     "Existing M1 scheduler header build compatibility edit is separately reported.\n"
-    "Resolved configuration retained unchanged apart from release suffix; original Samsung defconfig seed remains.\n"
+    "M15a baseline used unchanged resolved configuration; M15b aligns named native memory settings before this audit.\n"
     "ZRAM enabled and ZSWAP/VNSWAP disabled as in previous migration baseline; no tuning changes made here.\n"
     "Missing Android ABI features require concrete userspace evidence before consideration; do not fake CAP_LAST_CAP.\n"
     "Source/config evidence does not establish hardware operation, Android boot compatibility or memory performance.\n")
@@ -7810,5 +7910,5 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M15a.
+# No AK3 installer or boot image is produced at M15b.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
