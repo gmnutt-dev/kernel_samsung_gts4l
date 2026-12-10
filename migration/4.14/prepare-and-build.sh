@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M16b1\nstatus=Offline boot body reconstruction and device-specific validation, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M17a\nstatus=Early boot diagnostic configuration and ramoops layout audit, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -6249,7 +6249,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m16b1"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m17a"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -6360,6 +6360,62 @@ print("M15b native zram default compressor:",m[1])
     "All effective Kconfig changes reported; Android ABI and hardware validation remain outstanding.\n")
 print("M15b resolved native memory configuration gate PASSED; effective changed options:",len(changed))
 PY
+# M17a: diagnostic-only boot build after first physical reboot loop.
+# Built-in nokaslr is NOT reliable for this donor's early KASLR parser:
+# it reads /chosen/bootargs preferentially. Disable the Kconfig option
+# for this one diagnostic build; keep the native code unchanged.
+cp "$out/.config" "$dest/m17a-before.config"
+scripts/config --file "$out/.config" \
+    --disable RANDOMIZE_BASE \
+    --disable CMDLINE_FORCE --disable CMDLINE_FROM_BOOTLOADER \
+    --enable CMDLINE_EXTEND --set-str CMDLINE "ignore_loglevel initcall_debug printk.time=1"
+make O="$out" HOSTCC="gcc -fcommon" olddefconfig
+python3 - "$out" "$dest" <<'PY'
+from pathlib import Path
+import re,sys
+out,dest=map(Path,sys.argv[1:])
+def config(p):
+    d={}
+    for line in p.read_text().splitlines():
+        m=re.fullmatch(r"CONFIG_(\w+)=(.*)",line)
+        if m: d[m[1]]=m[2]
+        m=re.fullmatch(r"# CONFIG_(\w+) is not set",line)
+        if m: d[m[1]]="n"
+    return d
+before=config(dest/"m17a-before.config")
+after=config(out/".config")
+assert after.get("RANDOMIZE_BASE")=="n"
+assert after.get("CMDLINE_EXTEND")=="y"
+assert after.get("CMDLINE_FORCE")!="y"
+assert after.get("CMDLINE")=='"ignore_loglevel initcall_debug printk.time=1"'
+for k in ("PSTORE","PSTORE_RAM","PSTORE_CONSOLE","PSTORE_PMSG","QCOM_WATCHDOG_V2","WATCHDOG","THERMAL","PSI","MEMCG","ZRAM","PROCESS_RECLAIM"):
+    assert before.get(k)==after.get(k)=="y",(k,before.get(k),after.get(k))
+assert before.get("PANIC_TIMEOUT")==after.get("PANIC_TIMEOUT")=="5"
+changes=[(k,before.get(k,"absent"),after.get(k,"absent")) for k in sorted(set(before)|set(after)) if before.get(k)!=after.get(k)]
+with (dest/"m17a-config-diff.tsv").open("w") as f:
+    f.write("option\tbefore\tafter\n")
+    for row in changes:
+        f.write("\t".join(row)+"\n")
+        print("M17a diagnostic config:",*row)
+PY
+# Verify the native ramoops layout matches the recovery kernel's original
+# region: one 256 KiB record, console, ftrace, pmsg, no per-CPU flags.
+for name in msm8998-sec-gts4lwifi-r02 msm8998-sec-gts4lwifi-r04 msm8998-sec-gts4lwifi-r06; do
+    dt="$dest/$name.dtb"
+    node="/reserved-memory/ramoops@84F00000"
+    test "$(fdtget -t s "$dt" "$node" compatible)" = ramoops
+    test "$(fdtget -t x "$dt" "$node" reg)" = "0 84f00000 0 100000"
+    for opt in record-size console-size ftrace-size pmsg-size; do
+        test "$(fdtget -t x "$dt" "$node" "$opt")" = 40000
+    done
+    if fdtget -t x "$dt" "$node" flags >/dev/null 2>&1; then
+        test "$(fdtget -t x "$dt" "$node" flags)" = 0
+    fi
+done
+printf 'M17a original ramoops physical layout verified in all three candidate DTBs\n'
+cat > "$dest/M17A-DIAGNOSTIC-GATE.txt" <<'EOF'
+NOT FLASHABLE AS DELIVERED. First physical M16b1 boot rebooted before animation; recovery last_kmsg contained recovery bootloader log, recovery dmesg was 4.4, pstore empty. This trial disables KASLR via Kconfig (including dependent relocation/module settings as resolved by Kconfig) and adds verbose initcall logging using CMDLINE_EXTEND, not FORCE. No donor source changes, no RAM logging region changes, no watchdog or thermal protection changes, no memory-management changes. A diagnostic trial, not a production security setting. If it still fails without logs, investigate bootloader handoff, early persistent instrumentation and reserved-memory ownership. Restore baseline KASLR before normal use. Do not assume verbose logging can capture a crash before ramoops registration. Repackage only using verified original backup, fresh payload checksums and matching AVB metadata; preserve known-good rollback and recovery.
+EOF
 # Publish requested configuration separately, before any compiler normalization.
 cp "$out/.config" "$dest/requested-kernel.config"
 cp "$out/.config" "$dest/kernel.config"
@@ -8370,5 +8426,5 @@ PY
 cat > "$dest/M16B1-BOOT-GATE.txt" <<'EOF'
 NOT FLASHABLE. Device-specific offline tool validates the verified 64 MiB boot backup, original v0 header, kernel/ramdisk hashes, AVB footer bounds and candidate checksum. Prints original and candidate DTB identity cells plus AVB algorithm type. Optional explicit reconstruction writes only an unsealed body with verified legacy SHA1 boot ID convention. No footer reuse, AVB signing, vbmeta alteration, boot partition writes or installer. Actual original backup not available to CI; device-specific validation must run on host. Confirm live board IDs, original AVB metadata, independently usable recovery path and hardware safety before creating a flashable test image.
 EOF
-# No AK3 installer or flashable boot image is produced at M16b1.
+# No AK3 installer or flashable boot image is produced at M17a.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
