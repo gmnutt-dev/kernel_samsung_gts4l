@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M9: RPM clock and PLL integration; effective configuration verification. Samsung hardware graft onto the OnePlus CAF 4.14 kernel.
+# M10: activate RPM transport and GCC in non-flashable trial DTBs. Samsung hardware graft onto the OnePlus CAF 4.14 kernel.
 # Never flash this integration trial: compiling is not proof of board compatibility.
 set -euo pipefail
 dest="$(realpath "$1")"
@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M9\nstatus=RPM/PLL clock integration trial, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M10\nstatus=RPM/GCC provider activation trial, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -1099,6 +1099,68 @@ with (dest/"m9-provider-binding-evidence.txt").open("w") as f:
     "CPU OSM needs compatible and parent-clock reconciliation. Keep Samsung speedbin/voltage tables.\n"
     "DP link divider and HDMI PLL are deliberately unmapped. Debug muxes, auxiliary MMCC clocks, audio, ADC, thermal, ABI remain open.\n")
 PY
+# M10: expose legacy CE1 fixed-factor clocks in a separate ID namespace.
+# The native GCC fixed-factor clocks are already registered by GCC probe;
+# their numeric indices overlap native PLL indices. Never use those indices
+# to address the fixed factors in the native regmap clock array.
+python3 - "$donor" "$samsung" "$dest" <<'PY'
+from pathlib import Path
+import re,sys
+root,old,dest=map(Path,sys.argv[1:])
+def edit(path,a,b):
+    p=root/path
+    s=p.read_text()
+    assert s.count(a)==1,(path,a,s.count(a))
+    p.write_text(s.replace(a,b))
+edit("drivers/clk/qcom/common.h","struct qcom_cc_desc {","""struct qcom_cc_legacy_clock {
+    u32 id;
+    struct clk_hw *hw;
+};
+
+struct qcom_cc_desc {
+    const struct qcom_cc_legacy_clock *legacy_clks;
+    size_t num_legacy_clks;""")
+edit("drivers/clk/qcom/common.c","struct qcom_cc {\n","""struct qcom_cc {
+    const struct qcom_cc_legacy_clock *legacy_clks;
+    size_t num_legacy_clks;
+""")
+edit("drivers/clk/qcom/common.c",
+     '\tcc->rclks = rclks;',
+     '\tcc->legacy_clks = desc->legacy_clks;\n\tcc->num_legacy_clks = desc->num_legacy_clks;\n\tcc->rclks = rclks;')
+edit("drivers/clk/qcom/common.c",
+     '        int rc = gts4l_translate_clock(clkspec->np, idx, &idx);',
+     '''        size_t i;
+        int rc;
+        for (i = 0; i < cc->num_legacy_clks; i++)
+            if (cc->legacy_clks[i].id == idx)
+                return cc->legacy_clks[i].hw;
+        rc = gts4l_translate_clock(clkspec->np, idx, &idx);''')
+edit("drivers/clk/qcom/gcc-msm8998.c",
+     "static const struct qcom_cc_desc gcc_msm8998_desc = {",
+     """static const struct qcom_cc_legacy_clock gts4l_gcc_fixed_clks[] = {
+    { 0x2eb28c01U, &gcc_ce1_ahb_m_clk.hw },
+    { 0xc174dfbaU, &gcc_ce1_axi_m_clk.hw },
+};
+
+static const struct qcom_cc_desc gcc_msm8998_desc = {
+    .legacy_clks = gts4l_gcc_fixed_clks,
+    .num_legacy_clks = ARRAY_SIZE(gts4l_gcc_fixed_clks),""")
+# Validate reset namespace by matching the real old/new controller tables.
+# Neither translate nor guess reset IDs: preserve exactly matching entries.
+def table(p,n):
+    s=p.read_text()
+    m=re.search(r'\b'+re.escape(n)+r'\s*\[\s*\]\s*=\s*\{(.*?)^\s*\};',s,re.M|re.S)
+    assert m,n
+    return dict((k,int(v,16)) for k,v in re.findall(r'\[(\w+)\]\s*=\s*\{\s*(0x[0-9a-fA-F]+)',m.group(1)))
+a=table(old/"drivers/clk/msm/clock-gcc-8998.c","gcc_8998_resets")
+b=table(root/"drivers/clk/qcom/gcc-msm8998.c","gcc_msm8998_resets")
+assert a==b,(a,b)
+legacy=(old/"include/dt-bindings/clock/msm-clocks-8998.h").read_text()
+for sym,val in [("clk_gcc_ce1_ahb_m_clk",0x2eb28c01),("clk_gcc_ce1_axi_m_clk",0xc174dfba)]:
+    m=re.search(r'^#define\s+'+sym+r'\s+(0x[0-9a-fA-F]+)',legacy,re.M)
+    assert m and int(m.group(1),16)==val,sym
+print("M10 GCC fixed-factor namespace and reset register tables verified")
+PY
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
 config SEC_GTS4LWIFI_PROJECT
@@ -1232,7 +1294,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m9"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m10"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -1493,6 +1555,153 @@ with (d/"m9-board-clock-coverage.tsv").open("w") as f:
         if "r06" in r["dtb"]:counts[row[-1]]+=1
 print("M9 r06 coverage:",dict(counts))
 PY
+# M10: materialize trial DTBs. Baseline M7-M9 audit files intentionally
+# describe the pre-activation DTBs; keep those separately for comparison.
+# Use libfdt utilities to avoid accidental textual replacement of numbers.
+python3 - "$donor" "$dest" <<'PY'
+from pathlib import Path
+import csv,collections,struct,sys,subprocess,shutil
+root,dest=map(Path,sys.argv[1:])
+def run(*args):
+    return subprocess.check_output([str(x) for x in args],text=True).strip()
+def parse(p):
+    b=p.read_bytes()
+    magic,total,off,strings,*_=struct.unpack_from(">10I",b)
+    assert magic==0xd00dfeed and total<=len(b)
+    nodes={}; stack=[]
+    while off<total:
+        t=struct.unpack_from(">I",b,off)[0];off+=4
+        if t==1:
+            e=b.index(0,off);name=b[off:e].decode();off=(e+4)&~3
+            stack.append(name);nodes["/".join(stack) or "/"]={}
+        elif t==2:stack.pop()
+        elif t==3:
+            n,i=struct.unpack_from(">II",b,off);off+=8
+            k=b[strings+i:b.index(0,strings+i)].decode()
+            nodes["/".join(stack) or "/"][k]=b[off:off+n];off=(off+n+3)&~3
+        elif t==4:pass
+        elif t==9:return nodes
+        else:raise ValueError((p,t))
+    raise ValueError("missing FDT_END")
+def cells(b):
+    assert len(b)%4==0
+    return list(struct.unpack(">%dI"%(len(b)//4),b))
+def read(n):
+    with (dest/n).open() as f:return list(csv.DictReader(f,delimiter="\t"))
+rpmmap={int(r["legacy_id"],16):int(r["native_index"]) for r in read("m9-cross-provider-clock-map.tsv") if r["old_provider"]=="gcc" and r["native_provider"]=="rpmcc"}
+gccmap={int(r["legacy_id"],16):int(r["native_index"]) for r in read("m8-provider-clock-map.tsv") if r["provider"]=="gcc" and r["native_index"]}
+fixed={0x2eb28c01,0xc174dfba}
+# Keep old physical addresses and regulator values. Cross-check against
+# the donor's pinned MSM8998 board definitions before making changes.
+dts=(root/"arch/arm64/boot/dts/qcom/msm8998.dtsi").read_text()
+for evidence in ('reg = <0x778000 0x7000>;', 'reg = <0x17911000 0x1000>;', 'compatible = "qcom,msm8998-apcs-hmss-global";', 'interrupts = <GIC_SPI 168 IRQ_TYPE_EDGE_RISING>;', 'mboxes = <&apcs_glb 0>;'):
+    assert evidence in dts,evidence
+baseline=dest/"m10-baseline-dtbs";baseline.mkdir()
+report=[]
+for dtb in sorted(dest.glob("*.dtb")):
+    shutil.copy2(dtb,baseline/dtb.name)
+    n=parse(dtb)
+    oldbus="/soc/qcom,rpm-smd"
+    transport="/soc/qcom,glink-smem-native-xprt-rpm@778000"
+    gcc="/soc/qcom,gcc@100000"
+    ram="/soc/rpm-glink-message-ram@778000"
+    mbox="/soc/mailbox@17911000"
+    rpmcc=oldbus+"/qcom,rpmcc"
+    assert n[oldbus]["compatible"]==b"qcom,rpm-glink\0"
+    assert n[transport]["compatible"]==b"qcom,glink-rpm-native-xprt\0"
+    assert cells(n[transport]["reg"])==[0x778000,0x7000,0x17911008,4]
+    assert cells(n[transport]["qcom,irq-mask"])==[1]
+    irq=cells(n[transport]["interrupts"]);assert irq==[0,168,1]
+    assert n[gcc]["compatible"]==b"qcom,gcc-8998-v2\0"
+    assert cells(n[gcc]["reg"])==[0x100000,0xb0000]
+    assert all(p not in n for p in (ram,mbox,rpmcc))
+    handles={cells(v.get("phandle",v.get("linux,phandle",b"")))[0]:p for p,v in n.items() if "phandle" in v or "linux,phandle" in v}
+    gh=cells(n[gcc]["phandle"])[0]
+    rh,mh,ch=range(max(handles)+1,max(handles)+4)
+    def put(p,k,*values,typ="x"):
+        run("fdtput","-t",typ,dtb,p,k,*([format(v,"x") for v in values] if typ=="x" else values))
+    def new(p):run("fdtput","-c",dtb,p)
+    def delete(p,k):run("fdtput","-d",dtb,p,k)
+    new(ram);put(ram,"compatible","qcom,rpm-msg-ram",typ="s")
+    put(ram,"reg",0x778000,0x7000);put(ram,"phandle",rh)
+    new(mbox);put(mbox,"compatible","qcom,msm8998-apcs-hmss-global",typ="s")
+    put(mbox,"reg",0x17911000,0x1000);put(mbox,"#mbox-cells",1);put(mbox,"phandle",mh)
+    put(transport,"compatible","qcom,glink-rpm",typ="s")
+    # Native transport obtains message RAM and IPC from separate providers.
+    for k in ("reg","reg-names","qcom,irq-mask"):
+        delete(transport,k)
+    put(transport,"qcom,rpm-msg-ram",rh);put(transport,"mboxes",mh,0)
+    put(oldbus,"compatible","qcom,rpm-smd",typ="s")
+    put(oldbus,"interrupts",*irq);put(oldbus,"rpm-channel-type",15)
+    new(rpmcc);put(rpmcc,"compatible","qcom,rpmcc-msm8998","qcom,rpmcc",typ="s")
+    put(rpmcc,"#clock-cells",1);put(rpmcc,"phandle",ch)
+    put(gcc,"compatible","qcom,gcc-msm8998-v2",typ="s")
+    put(gcc,"samsung,legacy-clock-ids")
+    # Only rewrite actual clock phandle specifiers, using their provider
+    # cell width. Keep GCC hashes for the opt-in translator; redirect RPM
+    # hashes to distinct native RPM resource/voter indices.
+    counts=collections.Counter(); changes=[]; unresolved=[]
+    for p,v in n.items():
+        for prop in ("clocks","assigned-clocks","assigned-clock-parents"):
+            if prop not in v:continue
+            a=cells(v[prop]);i=0;out=list(a)
+            while i<len(a):
+                h=a[i]
+                if h==0:
+                    i+=1;continue
+                assert h in handles,(dtb,p,prop,h)
+                provider=n[handles[h]]
+                width=cells(provider["#clock-cells"])[0]
+                assert i+1+width<=len(a),(dtb,p,prop)
+                if h==gh:
+                    assert width==1
+                    ident=a[i+1]
+                    if ident in rpmmap:
+                        out[i:i+2]=[ch,rpmmap[ident]]
+                        counts["rpm"]+=1
+                        changes.append((p,prop,hex(ident),"rpmcc",rpmmap[ident]))
+                    elif ident in gccmap or ident in fixed:
+                        counts["gcc"]+=1
+                    else:
+                        unresolved.append((p,prop,hex(ident)))
+                i+=1+width
+            if out!=a:put(p,prop,*out)
+    # The Samsung regulator subtree and supply phandles must be byte-for-byte
+    # unchanged. Check every preexisting property except intended clock edits.
+    after=parse(dtb)
+    for p,v in n.items():
+        if p.startswith(oldbus+"/"):
+            assert p in after and all(after[p].get(k)==b for k,b in v.items() if k not in ("clocks","assigned-clocks","assigned-clock-parents")),(dtb,p)
+        for k,b in v.items():
+            if k.endswith("-supply"):
+                assert after[p].get(k)==b,(dtb,p,k)
+    assert not unresolved,(dtb.name,unresolved)
+    assert after[gcc]["samsung,legacy-clock-ids"]==b""
+    assert cells(after[rpmcc]["phandle"])==[ch]
+    # Retain actual activated DTS and recompile to validate DTB structure.
+    # The generated binary is the audited input to later boot packaging.
+    target=root/"arch/arm64/boot/dts/samsung"/(dtb.stem+".dts")
+    with (dest/(dtb.stem+".m10.dtc.log")).open("w") as err:
+        subprocess.run(["dtc","-I","dtb","-O","dts","-o",str(target),str(dtb)],stderr=err,check=True)
+        subprocess.run(["dtc","-I","dts","-O","dtb","-o",str(dtb),str(target)],stderr=err,check=True)
+    final=parse(dtb)
+    assert final==after,(dtb,"DT roundtrip changed properties")
+    report.extend((dtb.name,*x) for x in changes)
+    print("M10",dtb.name,"RPM consumer references redirected",counts["rpm"],"GCC references covered",counts["gcc"],"unmapped",len(unresolved))
+with (dest/"m10-rpm-clock-redirects.tsv").open("w") as f:
+    w=csv.writer(f,delimiter="\t",lineterminator="\n")
+    w.writerow(["dtb","consumer","property","legacy_id","provider","native_index"]);w.writerows(report)
+(dest/"M10-BOOT-GATE.txt").write_text(
+    "NOT FLASHABLE. Trial DTBs activate native RPM transport, RPM clocks, and GCC. "
+    "M7-M9 reports are baseline/pre-activation; M10 redirects are actual trial changes. "
+    "No regulator resource or voltage constraints altered. GCC reset register tables checked; "
+    "fixed-factor clocks have independent legacy lookup. Hardware semantics, RPM probe/SMEM transport, "
+    "MMCC/GPU/CPU/PLL provider activation, ADC/thermal, vendor ABI and board boot remain unverified.\n")
+PY
+# Refresh source manifest to include the actual activated DTS files.
+git add -A
+git diff --cached --stat > "$dest/source-diff-stat.txt"
+git diff --cached --name-status > "$dest/source-diff-files.txt"
 # Keep compiling independent objects after an error to expose integration blockers.
 jobs="$(nproc)"
 if (( jobs > 24 )); then jobs=24; fi
@@ -1554,5 +1763,5 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M9.
+# No AK3 installer or boot image is produced at M10.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
