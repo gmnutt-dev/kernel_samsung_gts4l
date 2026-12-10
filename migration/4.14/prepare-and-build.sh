@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M11: CPU OSM, early GPUCC, MMCC and internal display PLL trial. Samsung hardware graft onto the OnePlus CAF 4.14 kernel.
+# M11.1: preserve validated Samsung DSI PLL supplies in the M11 provider trial. Samsung hardware graft onto the OnePlus CAF 4.14 kernel.
 # Never flash this integration trial: compiling is not proof of board compatibility.
 set -euo pipefail
 dest="$(realpath "$1")"
@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M11\nstatus=CPU/MMCC/DSI provider activation trial, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M11.1\nstatus=CPU/MMCC/DSI provider activation trial, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -1312,7 +1312,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m11"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m11.1"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -1742,8 +1742,9 @@ for dtb in sorted(dest.glob("*.dtb")):
     # clock handles. Explicitly disable this diagnostic-only consumer.
     assert m11before[dbg]["compatible"]==b"qcom,cc-debug-8998\0"
     put(dbg,"status","disabled",typ="s")
-    # Supply-entry binding is required by native PLL utility. Keep the
-    # existing gdsc-supply phandle; this is a switch, not a voltage change.
+    # M11.1: all pinned Samsung Wi-Fi revisions already have the donor's
+    # GDSC supply-entry layout. Validate it, do not recreate or overwrite it.
+    # Keep the original supply phandle and all voltage/load constraints.
     for p,index,dyn in [(dsi0,0,0xc994200),(dsi1,1,0xc996200)]:
         props=m11before[p]
         assert cells(props["cell-index"])==[index]
@@ -1754,11 +1755,15 @@ for dtb in sorted(dest.glob("*.dtb")):
         put(p,"reg-names","pll_base","phy_base","gdsc_base","dynamic_pll_base",typ="s")
         supplies=p+"/qcom,platform-supply-entries"
         entry=supplies+"/qcom,platform-supply-entry@0"
-        assert supplies not in m11before
-        new(supplies);put(supplies,"#address-cells",1);put(supplies,"#size-cells",0)
-        new(entry);put(entry,"reg",0);put(entry,"qcom,supply-name","gdsc",typ="s")
+        expected_parent={"#address-cells":struct.pack(">I",1),
+                         "#size-cells":struct.pack(">I",0)}
+        expected_entry={"reg":struct.pack(">I",0),"qcom,supply-name":b"gdsc\0"}
         for k in ("min-voltage","max-voltage","enable-load","disable-load"):
-            put(entry,"qcom,supply-"+k,0)
+            expected_entry["qcom,supply-"+k]=struct.pack(">I",0)
+        assert m11before.get(supplies)==expected_parent,(dtb.name,p,"GDSC supply parent mismatch",m11before.get(supplies))
+        assert m11before.get(entry)==expected_entry,(dtb.name,p,"GDSC supply entry mismatch",m11before.get(entry))
+        assert {q for q in m11before if q.startswith(supplies+"/")}=={entry},(dtb.name,p,"unexpected PLL supply descendants")
+        print("M11.1",dtb.name,p,"existing GDSC supply binding verified and retained")
     # Independent JPEG voters are native software clocks, not aliases
     # of the shared underlying JPEG rate clock.
     import re
@@ -1822,6 +1827,11 @@ for dtb in sorted(dest.glob("*.dtb")):
     # boot readiness or disabling their devices. The separate flash gate
     # remains unconditional. CPU voltage/speedbin and GPU settings exact.
     after11=parse(dtb)
+    for pll in (dsi0,dsi1):
+        prefix=pll+"/qcom,platform-supply-entries"
+        before_supply={p:v for p,v in m11before.items() if p==prefix or p.startswith(prefix+"/")}
+        after_supply={p:v for p,v in after11.items() if p==prefix or p.startswith(prefix+"/")}
+        assert before_supply==after_supply,(dtb.name,pll,"PLL supply subtree changed")
     for p in (cpu,gfx):
         for k,v in m11before[p].items():
             if "speedbin" in k or k.endswith("-supply"):
@@ -1849,7 +1859,7 @@ with (dest/"m10-rpm-clock-redirects.tsv").open("w") as f:
     "MMCC/GPU/CPU/PLL provider activation, ADC/thermal, vendor ABI and board boot remain unverified.\n")
 PY
 cat > "$dest/M11-BOOT-GATE.txt" <<'EOF'
-NOT FLASHABLE. Trial DTBs activate CPU OSM, early GPUCC, MMCC, JPEG voters and internal DSI PLL providers. All CPU speedbin properties and original regulator supply references are preserved. Legacy debug controller is explicitly disabled. Full GFXCC still needs GPU MX voltage-vote reconciliation; DP and HDMI PLLs, external audio clock, ADC/thermal, storage and Android ABI are not validated. Any active unresolved references in the M11 reports are blockers. M7-M9 reports describe the baseline rather than final trial DTBs.
+NOT FLASHABLE. Trial DTBs activate CPU OSM, early GPUCC, MMCC, JPEG voters and internal DSI PLL providers. All CPU speedbin properties, original regulator supply references and validated DSI GDSC supply subtrees are preserved. Legacy debug controller is explicitly disabled. Full GFXCC still needs GPU MX voltage-vote reconciliation; DP and HDMI PLLs, external audio clock, ADC/thermal, storage and Android ABI are not validated. Any active unresolved references in the M11 reports are blockers. M7-M9 reports describe the baseline rather than final trial DTBs.
 EOF
 # Refresh source manifest to include the actual activated DTS files.
 git add -A
@@ -1916,5 +1926,5 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M11.
+# No AK3 installer or boot image is produced at M11.1.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
