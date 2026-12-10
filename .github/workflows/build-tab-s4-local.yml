@@ -84,3 +84,12 @@ jobs:
           mv "$staging" "$dest"
           printf 'Verified local artifacts: %s\n' "$dest"
           printf '### Verified local kernel artifacts\n\n`%s`\n' "$dest" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload verified kernel artifacts to GitHub
+        uses: actions/upload-artifact@v4
+        with:
+          name: TabS4-SM-T830-Stage8G-${{ github.run_number }}-${{ github.run_attempt }}
+          path: ${{ env.ARTIFACT_ROOT }}/${{ github.run_id }}-${{ github.run_attempt }}/
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 7
