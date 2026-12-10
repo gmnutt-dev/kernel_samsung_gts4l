@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M14d2c2a\nstatus=Native LMH read-only observation and firmware payload test, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M14d2c2b\nstatus=Native LMH firmware and IRQ mitigation trial, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -3612,6 +3612,228 @@ print("M14d2c2a original LMH protocol verified; read-only observer generated")
 PY
 cc -Wall -Wextra -Werror -I"$donor/drivers/thermal" "$dest/m14d2c2a-lmh-protocol-test.c" -o "$dest/m14d2c2a-lmh-protocol-test"
 "$dest/m14d2c2a-lmh-protocol-test" | tee "$dest/m14d2c2a-lmh-protocol-test.log"
+# M14d2c2b: extend the existing observer with guarded original LMH
+# threshold programming and IRQ-driven scheduler capacity reporting.
+python3 - "$donor" "$samsung" "$dest" <<'PY'
+from pathlib import Path
+import sys
+root,old,dest=map(Path,sys.argv[1:])
+legacy=(old/"drivers/thermal/msm_lmh_dcvs.c").read_text()
+walt=(root/"kernel/sched/walt.c").read_text()
+assert "sched_update_cpu_freq_min_max(&hw->core_map, 0, max_limit);" in legacy
+assert "void sched_update_cpu_freq_min_max(const cpumask_t *cpus, u32 fmin, u32 fmax)" in walt
+assert "writel_relaxed(0xFF, hw->int_clr_reg);" in legacy
+assert "dmac_flush_range(payload, (void *)payload + payload_len);" in legacy
+p=root/"drivers/thermal/gts4l-lmh-observer.c"
+s=p.read_text()
+def edit(a,b):
+    global s
+    assert s.count(a)==1,(a,s.count(a))
+    s=s.replace(a,b)
+edit("#include <linux/io.h>","#include <linux/io.h>\n#include <linux/interrupt.h>\n#include <linux/jiffies.h>\n#include <linux/pm_opp.h>\n#include <linux/sched.h>\n#include <linux/slab.h>\n#include <linux/workqueue.h>\n#include <asm/cacheflush.h>")
+edit("\tint scm_available;\n};",r'''	int scm_available;
+	struct device *dev;
+	void __iomem *irq_clear;
+	cpumask_t cpus;
+	struct delayed_work work;
+	int irq;
+	bool irq_claimed;
+	bool stopping;
+	unsigned long irq_masked;
+	u32 last_cap;
+	int programming_status;
+};''')
+a="static ssize_t request_raw_show("
+edit(a,r'''/* Use the original SCM buffer contract and cache maintenance.
+ * Firmware receives exactly five u32 words for these settings. */
+static int gts4l_lmh_write(struct gts4l_lmh *lmh, u32 setting, u32 value)
+{
+	struct scm_desc desc = {0};
+	u32 *payload;
+	unsigned int words;
+	int rc;
+
+	payload = kcalloc(6, sizeof(*payload), GFP_KERNEL);
+	if (!payload)
+		return -ENOMEM;
+	words = gts4l_lmh_payload(payload, GTS4L_LMH_THERMAL,
+				  setting, value, 0, 0);
+	desc.args[0] = SCM_BUFFER_PHYS(payload);
+	desc.args[1] = words * sizeof(*payload);
+	desc.args[2] = 0x44435653;
+	desc.args[3] = lmh->cluster ? 0x6370312d : 0x6370302d;
+	desc.args[4] = 0;
+	desc.arginfo = SCM_ARGS(5, SCM_RO, SCM_VAL, SCM_VAL, SCM_VAL, SCM_VAL);
+	dmac_flush_range(payload, (void *)payload + desc.args[1]);
+	rc = scm_call2(SCM_SIP_FNID(SCM_SVC_LMH, 0x10), &desc);
+	kfree(payload);
+	return rc;
+}
+
+static int gts4l_lmh_program(struct gts4l_lmh *lmh)
+{
+	int rc;
+
+	/* Original Samsung order: enable, high, low, arm.
+	 * No attempt to disable protection on partial failure. */
+	rc = gts4l_lmh_write(lmh, GTS4L_LMH_ENABLE, 1);
+	if (!rc)
+		rc = gts4l_lmh_write(lmh, GTS4L_LMH_HIGH, 85000);
+	if (!rc)
+		rc = gts4l_lmh_write(lmh, GTS4L_LMH_LOW, 84500);
+	if (!rc)
+		rc = gts4l_lmh_write(lmh, GTS4L_LMH_ARM, 65000);
+	return rc;
+}
+
+/* 4.14 OPP lookups return references; release them on every success.
+ * Unknown or zero register values never release an existing cap. */
+static int gts4l_lmh_read_cap(struct gts4l_lmh *lmh, u32 *cap, u32 *max)
+{
+	struct device *cpu = get_cpu_device(cpumask_first(&lmh->cpus));
+	struct dev_pm_opp *opp;
+	unsigned long hz = ULONG_MAX, requested;
+	u32 raw = gts4l_lmh_decode(readl_relaxed(lmh->request));
+
+	if (!cpu || !raw)
+		return -ENODATA;
+	opp = dev_pm_opp_find_freq_floor(cpu, &hz);
+	if (IS_ERR(opp))
+		return PTR_ERR(opp);
+	dev_pm_opp_put(opp);
+	*max = hz / 1000;
+	requested = (unsigned long)raw * 1000;
+	hz = requested;
+	opp = dev_pm_opp_find_freq_floor(cpu, &hz);
+	if (IS_ERR(opp) && PTR_ERR(opp) == -ERANGE) {
+		hz = requested;
+		opp = dev_pm_opp_find_freq_ceil(cpu, &hz);
+	}
+	if (IS_ERR(opp))
+		return PTR_ERR(opp);
+	dev_pm_opp_put(opp);
+	*cap = hz / 1000;
+	return (*cap && *max && *cap <= *max) ? 0 : -ERANGE;
+}
+
+static void gts4l_lmh_poll(struct work_struct *work)
+{
+	struct gts4l_lmh *lmh = container_of(to_delayed_work(work),
+					 struct gts4l_lmh, work);
+	u32 cap, max;
+	int rc;
+
+	if (READ_ONCE(lmh->stopping))
+		return;
+	rc = gts4l_lmh_read_cap(lmh, &cap, &max);
+	if (rc) {
+		dev_warn_ratelimited(lmh->dev, "LMH limit unavailable: %d\n", rc);
+		goto retry;
+	}
+	if (READ_ONCE(lmh->last_cap) != cap) {
+		sched_update_cpu_freq_min_max(&lmh->cpus, 0, cap);
+		WRITE_ONCE(lmh->last_cap, cap);
+	}
+	if (cap >= max) {
+		if (test_bit(0, &lmh->irq_masked)) {
+			/* Original hardware acknowledgement sequence. */
+			writel_relaxed(0xff, lmh->irq_clear);
+			mb();
+			clear_bit(0, &lmh->irq_masked);
+			if (!READ_ONCE(lmh->stopping))
+				enable_irq(lmh->irq);
+		}
+		return;
+	}
+retry:
+	if (!READ_ONCE(lmh->stopping))
+		queue_delayed_work(system_wq, &lmh->work, msecs_to_jiffies(10));
+}
+
+static irqreturn_t gts4l_lmh_irq(int irq, void *data)
+{
+	struct gts4l_lmh *lmh = data;
+
+	if (!READ_ONCE(lmh->stopping) &&
+	    !test_and_set_bit(0, &lmh->irq_masked)) {
+		disable_irq_nosync(irq);
+		queue_delayed_work(system_wq, &lmh->work, 0);
+	}
+	return IRQ_HANDLED;
+}
+
+static ssize_t programming_status_show(struct device *dev,
+	struct device_attribute *attr, char *buf)
+{
+	struct gts4l_lmh *lmh = dev_get_drvdata(dev);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", READ_ONCE(lmh->programming_status));
+}
+static DEVICE_ATTR_RO(programming_status);
+
+static ssize_t scheduler_limit_khz_show(struct device *dev,
+	struct device_attribute *attr, char *buf)
+{
+	struct gts4l_lmh *lmh = dev_get_drvdata(dev);
+
+	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(lmh->last_cap));
+}
+static DEVICE_ATTR_RO(scheduler_limit_khz);
+
+'''+a)
+edit("\t&dev_attr_scm_command_available.attr,","\t&dev_attr_scm_command_available.attr,\n\t&dev_attr_programming_status.attr,\n\t&dev_attr_scheduler_limit_khz.attr,")
+edit("\tint cpu, count = 0;","\tint cpu, count = 0, rc;\n\tcpumask_t mask;")
+edit("\tfor_each_possible_cpu(cpu) {","\tcpumask_clear(&mask);\n\tfor_each_possible_cpu(cpu) {")
+edit("\t\tif (ref == np)\n\t\t\tcount++;","\t\tif (ref == np) {\n\t\t\tcount++;\n\t\t\tcpumask_set_cpu(cpu, &mask);\n\t\t}")
+edit("\tlmh->cluster = cluster;","\tlmh->cluster = cluster;\n\tlmh->dev = &pdev->dev;\n\tcpumask_copy(&lmh->cpus, &mask);\n\tlmh->programming_status = -EOPNOTSUPP;\n\tINIT_DELAYED_WORK(&lmh->work, gts4l_lmh_poll);")
+edit("\treturn sysfs_create_group(&pdev->dev.kobj, &gts4l_lmh_group);",r'''	rc = sysfs_create_group(&pdev->dev.kobj, &gts4l_lmh_group);
+	if (rc)
+		return rc;
+	/* Remain an observer if any prerequisite is missing. Do not
+	 * change firmware until the interrupt path is established. */
+	if (!of_property_read_bool(np, "samsung,gts4l-lmh-program-trial") ||
+	    lmh->scm_available <= 0)
+		return 0;
+	lmh->irq_clear = devm_ioremap(&pdev->dev, irq_clear, sizeof(u32));
+	if (!lmh->irq_clear) {
+		WRITE_ONCE(lmh->programming_status, -ENOMEM);
+		return 0;
+	}
+	lmh->irq = platform_get_irq(pdev, 0);
+	if (lmh->irq < 0) {
+		WRITE_ONCE(lmh->programming_status, lmh->irq);
+		return 0;
+	}
+	rc = devm_request_threaded_irq(&pdev->dev, lmh->irq, NULL,
+			gts4l_lmh_irq, IRQF_TRIGGER_HIGH | IRQF_ONESHOT,
+			dev_name(&pdev->dev), lmh);
+	if (rc) {
+		WRITE_ONCE(lmh->programming_status, rc);
+		return 0;
+	}
+	lmh->irq_claimed = true;
+	rc = gts4l_lmh_program(lmh);
+	WRITE_ONCE(lmh->programming_status, rc);
+	if (rc)
+		dev_err(&pdev->dev, "LMH programming incomplete: %d; retaining IRQ monitoring\n", rc);
+	else
+		dev_info(&pdev->dev, "LMH threshold commands accepted; runtime protection unverified\n");
+	queue_delayed_work(system_wq, &lmh->work, 0);
+	return 0;''')
+edit("\tsysfs_remove_group(&pdev->dev.kobj, &gts4l_lmh_group);\n\treturn 0;",r'''	struct gts4l_lmh *lmh = platform_get_drvdata(pdev);
+
+	WRITE_ONCE(lmh->stopping, true);
+	if (lmh->irq_claimed)
+		disable_irq(lmh->irq);
+	cancel_delayed_work_sync(&lmh->work);
+	sysfs_remove_group(&pdev->dev.kobj, &gts4l_lmh_group);
+	/* No attempt to disable the original firmware algorithm. */
+	return 0;''')
+edit("\t\t.of_match_table = gts4l_lmh_match,","\t\t.of_match_table = gts4l_lmh_match,\n\t\t.suppress_bind_attrs = true,")
+s=s.replace(" * Samsung MSM8998 LMH observation trial. No firmware programming,\n * IRQ ownership, interrupt clears or scheduler frequency votes."," * Samsung MSM8998 LMH activation trial. Original SCM programming,\n * IRQ ownership, interrupt clear and WALT scheduler reporting.")
+p.write_text(s)
+print("M14d2c2b original LMH threshold programming, IRQ polling and WALT reporting trial generated")
+PY
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
 config SEC_GTS4LWIFI_PROJECT
@@ -3748,7 +3970,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14d2c2a"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14d2c2b"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -4858,6 +5080,19 @@ for dtb in sorted(dest.glob("*.dtb")):
         subprocess.run(["dtc","-I","dts","-O","dtb","-o",str(dtb),str(target)],stderr=err,check=True)
     assert parse(dtb)==final14d2c2a,(dtb,"M14d2c2a DT roundtrip changed properties")
     print("M14d2c2a",dtb.name,"2 original LMH cluster observers; no firmware writes or IRQ claims")
+    for p,v in lmhs:
+        put(p,"samsung,gts4l-lmh-program-trial")
+    final14d2c2b=parse(dtb)
+    assert set(final14d2c2b)==set(final14d2c2a)
+    assert all(final14d2c2b[p]==v for p,v in final14d2c2a.items() if p not in lmhp)
+    for p in lmhp:
+        assert final14d2c2b[p]["samsung,gts4l-lmh-program-trial"]==b""
+        assert {k:v for k,v in final14d2c2b[p].items() if k!="samsung,gts4l-lmh-program-trial"}==final14d2c2a[p]
+    with (dest/(dtb.stem+".m14d2c2b.dtc.log")).open("w") as err:
+        subprocess.run(["dtc","-I","dtb","-O","dts","-o",str(target),str(dtb)],stderr=err,check=True)
+        subprocess.run(["dtc","-I","dts","-O","dtb","-o",str(dtb),str(target)],stderr=err,check=True)
+    assert parse(dtb)==final14d2c2b,(dtb,"M14d2c2b DT roundtrip changed properties")
+    print("M14d2c2b",dtb.name,"2 LMH activation trial flags; original 85/84.5/65C thresholds and IRQs preserved")
     print("M11",dtb.name,"redirects",len(m11changes),"unmapped activated-provider references",len(m11unmapped),"active",sum(x[3].startswith("ACTIVE") for x in m11unmapped))
 
     report.extend((dtb.name,*x) for x in changes)
@@ -4926,6 +5161,9 @@ EOF
 cat > "$dest/M14D2C2A-BOOT-GATE.txt" <<'EOF'
 NOT FLASHABLE. Original LMH command payload and request decoding tested; two board-specific read-only observers bind through original OSM child topology and expose raw register, decoded requested limit and SCM command availability. Observer changes no hardware mitigation registers, issues no LMH write commands, owns no IRQ and makes no scheduler vote. Original LMH 85C high, 84.5C low and 65C arm, 10ms poll and IRQ clear protocol retained as audited requirements; actual algorithm enable, interrupt handling, REL/CRNT and scheduler integration remain incomplete. No LMH hardware protection claim. All previous boot blockers remain. Do not boot.
 EOF
+cat > "$dest/M14D2C2B-BOOT-GATE.txt" <<'EOF'
+NOT FLASHABLE. M14d2c2b enables trial SCM thermal algorithm programming only after positive SCM command availability, explicit board flag, successful MMIO mapping and IRQ registration. Original enable/high/low/arm sequence, 85/84.5/65C thresholds, 10ms poll, OPP floor/ceil and WALT reporting, original IRQ acknowledgement. Failed or partial programming retains observation and IRQ monitoring; no rollback disables protection. No REL/CRNT algorithms, software LMH max-frequency caps or virtual limits_sensor ABI restored yet. OPP and WALT actual runtime availability, firmware command response semantics, startup/suspend/IRQ re-arm races and scheduler arbitration require hardware validation. No physical firmware calls or thermal testing performed. Prior boot blockers remain.
+EOF
 # Refresh source manifest to include the actual activated DTS files.
 git add -A
 git diff --cached --stat > "$dest/source-diff-stat.txt"
@@ -4975,6 +5213,10 @@ printf 'M13c.2 section mismatch gate PASSED\n'
 # Validate the independently rebuilt binary and its embedded config.
 "${CROSS_COMPILE}readelf" -h "$out/vmlinux" > "$dest/m7-elf-header.txt"
 "${CROSS_COMPILE}nm" --defined-only "$out/vmlinux" > "$dest/m7-linked-symbols.txt"
+grep -Fxq 'CONFIG_SCHED_WALT=y' "$out/.config"
+grep -Fxq 'CONFIG_PM_OPP=y' "$out/.config"
+for sym in gts4l_lmh_poll gts4l_lmh_irq sched_update_cpu_freq_min_max; do grep -Eq "[[:space:]]${sym}$" "$dest/m7-linked-symbols.txt"; done
+printf 'M14d2c2b LMH IRQ and WALT reporting linked\n'
 test -s "$out/drivers/thermal/gts4l-lmh-observer.o"
 grep -Eq '[[:space:]]gts4l_lmh_probe$' "$dest/m7-linked-symbols.txt"
 printf 'M14d2c2a native LMH observer linked\n'
@@ -5054,5 +5296,5 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M14d2c2a.
+# No AK3 installer or boot image is produced at M14d2c2b.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
