@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M14d2b2a\nstatus=Samsung cold restriction policy and secure reset audit, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M14d2b2b\nstatus=Native cold restriction votes and CPU policy floor trial, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -3028,6 +3028,298 @@ print("M14d2b2a native RPM/CPR/SCM/cpufreq source interfaces audited; no votes e
 PY
 cc -Wall -Wextra -Werror -I"$donor/drivers/thermal" "$dest/m14d2b2a-cold-policy-test.c" -o "$dest/m14d2b2a-cold-policy-test"
 "$dest/m14d2b2a-cold-policy-test" | tee "$dest/m14d2b2a-cold-policy-test.log"
+# M14d2b2b: separate cold-policy controller, so missing regulators do not
+# prevent the existing high-temperature CPU mitigation driver from binding.
+python3 - "$donor" "$dest" <<'PY'
+from pathlib import Path
+import sys
+root,dest=map(Path,sys.argv[1:])
+core=(root/"drivers/regulator/core.c").read_text()
+assert "if (*min_uV < rdev->constraints->min_uV)\n\t\t*min_uV = rdev->constraints->min_uV;" in core
+assert "ret = regulator_check_consumers(rdev, &min_uV, &max_uV);" in core
+thermal=root/"drivers/thermal"
+p=thermal/"gts4l-cold-policy.h"
+s=p.read_text()
+a="#endif\n"
+assert s.count(a)==1
+s=s.replace(a,r'''/* Never raise an existing maximum, including a hot thermal cap. */
+static inline unsigned int gts4l_cold_floor(unsigned int current_min,
+	unsigned int current_max, unsigned int requested)
+{
+	unsigned int floor = requested < current_max ? requested : current_max;
+
+	return floor > current_min ? floor : current_min;
+}
+'''+a)
+p.write_text(s)
+(thermal/"gts4l-cold-thermal.c").write_text(r'''// SPDX-License-Identifier: GPL-2.0
+/*
+ * Galaxy Tab S4 cold-temperature restriction trial.
+ * The regulator API values below are RPM level and CPR corner IDs,
+ * not literal voltages. No exclusive regulator or enable votes.
+ */
+#include <linux/cpu.h>
+#include <linux/cpufreq.h>
+#include <linux/device.h>
+#include <linux/err.h>
+#include <linux/jiffies.h>
+#include <linux/kernel.h>
+#include <linux/module.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/regulator/consumer.h>
+#include <linux/thermal.h>
+#include <linux/workqueue.h>
+#include "gts4l-cold-policy.h"
+
+#define GTS4L_TSENS_COUNT 20
+#define GTS4L_COLD_DIG 256
+#define GTS4L_COLD_GFX 5
+#define GTS4L_COLD_CPU 1248000
+
+struct gts4l_cold_thermal {
+	struct device *dev;
+	struct delayed_work work;
+	struct notifier_block freq_nb;
+	struct regulator *dig, *gfx;
+	const char *sensor[GTS4L_TSENS_COUNT];
+	enum gts4l_cold_state state;
+	bool dig_applied, gfx_applied, floor_on;
+	bool policy_refresh_pending;
+	unsigned int poll_ms;
+};
+
+/* Run after other existing policy adjusters. Never increase policy->max.
+ * The cpufreq driver subsequently verifies the resulting range. */
+static int gts4l_cold_adjust(struct notifier_block *nb,
+			    unsigned long event, void *data)
+{
+	struct gts4l_cold_thermal *t = container_of(nb,
+				struct gts4l_cold_thermal, freq_nb);
+	struct cpufreq_policy *policy = data;
+
+	if (event == CPUFREQ_ADJUST && READ_ONCE(t->floor_on))
+		policy->min = gts4l_cold_floor(policy->min, policy->max,
+					      GTS4L_COLD_CPU);
+	return NOTIFY_OK;
+}
+
+/* One update per online policy, not per CPU. A later CPU online or
+ * userspace policy update also runs the notifier. */
+static bool gts4l_cold_refresh_policies(void)
+{
+	cpumask_t done;
+	struct cpufreq_policy *policy;
+	int cpu;
+	bool complete = true;
+
+	cpumask_clear(&done);
+	get_online_cpus();
+	for_each_online_cpu(cpu) {
+		if (cpumask_test_cpu(cpu, &done))
+			continue;
+		policy = cpufreq_cpu_get(cpu);
+		if (!policy) {
+			complete = false;
+			continue;
+		}
+		cpumask_or(&done, &done, policy->related_cpus);
+		cpufreq_cpu_put(policy);
+		cpufreq_update_policy(cpu);
+	}
+	put_online_cpus();
+	return complete;
+}
+
+static void gts4l_cold_set_floor(struct gts4l_cold_thermal *t, bool on)
+{
+	if (READ_ONCE(t->floor_on) != on) {
+		WRITE_ONCE(t->floor_on, on);
+		t->policy_refresh_pending = true;
+	}
+	if (t->policy_refresh_pending)
+		t->policy_refresh_pending = !gts4l_cold_refresh_policies();
+}
+
+static void gts4l_cold_votes(struct gts4l_cold_thermal *t)
+{
+	int rc;
+
+	if (t->state == GTS4L_COLD_ON) {
+		if (!t->dig_applied) {
+			rc = regulator_set_voltage(t->dig, GTS4L_COLD_DIG, INT_MAX);
+			if (!rc)
+				t->dig_applied = true;
+			else
+				dev_err_ratelimited(t->dev, "cold DIG vote: %d\n", rc);
+		}
+		if (!t->gfx_applied) {
+			rc = regulator_set_voltage(t->gfx, GTS4L_COLD_GFX, INT_MAX);
+			if (!rc)
+				t->gfx_applied = true;
+			else
+				dev_err_ratelimited(t->dev, "cold GFX vote: %d\n", rc);
+		}
+		/* Keep successful votes on partial failure, retry failures.
+		 * Do not request higher CPU frequency until both votes succeed. */
+		gts4l_cold_set_floor(t, t->dig_applied && t->gfx_applied);
+	} else if (t->state == GTS4L_COLD_OFF) {
+		gts4l_cold_set_floor(t, false);
+		if (t->policy_refresh_pending)
+			return;
+		if (t->dig_applied) {
+			/* Original release request; regulator core clamps to 16. */
+			rc = regulator_set_voltage(t->dig, 0, INT_MAX);
+			if (!rc)
+				t->dig_applied = false;
+			else
+				dev_err_ratelimited(t->dev, "cold DIG release: %d\n", rc);
+		}
+		if (t->gfx_applied) {
+			rc = regulator_set_voltage(t->gfx, 1, INT_MAX);
+			if (!rc)
+				t->gfx_applied = false;
+			else
+				dev_err_ratelimited(t->dev, "cold GFX release: %d\n", rc);
+		}
+	}
+}
+
+static void gts4l_cold_work(struct work_struct *work)
+{
+	struct gts4l_cold_thermal *t = container_of(to_delayed_work(work),
+					struct gts4l_cold_thermal, work);
+	unsigned int i, valid = 0;
+	int lowest = INT_MAX, temp;
+	enum gts4l_cold_state next;
+
+	for (i = 0; i < GTS4L_TSENS_COUNT; i++) {
+		struct thermal_zone_device *zone;
+
+		/* Built-in TSENS driver suppresses runtime unbinding. */
+		zone = thermal_zone_get_zone_by_name(t->sensor[i]);
+		if (IS_ERR(zone) || thermal_zone_get_temp(zone, &temp))
+			continue;
+		lowest = min(lowest, temp);
+		valid++;
+	}
+	next = gts4l_cold_next(t->state, GTS4L_TSENS_COUNT, valid, lowest);
+	if (next != t->state) {
+		dev_info(t->dev, "cold state %d -> %d; valid=%u lowest=%d\n",
+			 t->state, next, valid, lowest);
+		t->state = next;
+	}
+	if (valid != GTS4L_TSENS_COUNT)
+		dev_warn_ratelimited(t->dev, "cold policy incomplete: %u/20\n", valid);
+	gts4l_cold_votes(t);
+	queue_delayed_work(system_freezable_wq, &t->work,
+			   msecs_to_jiffies(t->poll_ms));
+}
+
+static int gts4l_cold_probe(struct platform_device *pdev)
+{
+	struct device_node *np = pdev->dev.of_node;
+	struct gts4l_cold_thermal *t;
+	unsigned int i, j;
+	u32 v;
+	int rc;
+
+	t = devm_kzalloc(&pdev->dev, sizeof(*t), GFP_KERNEL);
+	if (!t)
+		return -ENOMEM;
+	t->dev = &pdev->dev;
+	if (of_property_read_u32(np, "polling-delay", &t->poll_ms) ||
+	    t->poll_ms != 100 ||
+	    of_property_read_u32(np, "samsung,cold-enable-millicelsius", &v) ||
+	    v != 5000 ||
+	    of_property_read_u32(np, "samsung,cold-release-millicelsius", &v) ||
+	    v != 10000 ||
+	    of_property_read_u32(np, "samsung,dig-floor-level", &v) ||
+	    v != GTS4L_COLD_DIG ||
+	    of_property_read_u32(np, "samsung,gfx-corner", &v) ||
+	    v != GTS4L_COLD_GFX ||
+	    of_property_read_u32(np, "samsung,cpu-floor-khz", &v) ||
+	    v != GTS4L_COLD_CPU ||
+	    of_property_count_strings(np, "samsung,thermal-zone-names") != GTS4L_TSENS_COUNT)
+		return -EINVAL;
+	for (i = 0; i < GTS4L_TSENS_COUNT; i++) {
+		rc = of_property_read_string_index(np, "samsung,thermal-zone-names",
+						  i, &t->sensor[i]);
+		if (rc)
+			return rc;
+		for (j = 0; j < i; j++)
+			if (!strcmp(t->sensor[i], t->sensor[j]))
+				return -EINVAL;
+	}
+	/* Optional API avoids silently substituting a dummy regulator. */
+	t->dig = devm_regulator_get_optional(&pdev->dev, "vdd-dig");
+	if (IS_ERR(t->dig))
+		return PTR_ERR(t->dig);
+	t->gfx = devm_regulator_get_optional(&pdev->dev, "vdd-gfx");
+	if (IS_ERR(t->gfx))
+		return PTR_ERR(t->gfx);
+	t->freq_nb.notifier_call = gts4l_cold_adjust;
+	t->freq_nb.priority = INT_MIN;
+	rc = cpufreq_register_notifier(&t->freq_nb, CPUFREQ_POLICY_NOTIFIER);
+	if (rc)
+		return rc;
+	platform_set_drvdata(pdev, t);
+	t->state = GTS4L_COLD_UNKNOWN;
+	INIT_DELAYED_WORK(&t->work, gts4l_cold_work);
+	queue_delayed_work(system_freezable_wq, &t->work,
+			   msecs_to_jiffies(t->poll_ms));
+	return 0;
+}
+
+/* Built-in board-specific driver; no userspace bind/unbind. */
+static int gts4l_cold_remove(struct platform_device *pdev)
+{
+	struct gts4l_cold_thermal *t = platform_get_drvdata(pdev);
+
+	cancel_delayed_work_sync(&t->work);
+	WRITE_ONCE(t->floor_on, false);
+	cpufreq_unregister_notifier(&t->freq_nb, CPUFREQ_POLICY_NOTIFIER);
+	gts4l_cold_refresh_policies();
+	return 0;
+}
+
+static const struct of_device_id gts4l_cold_match[] = {
+	{ .compatible = "samsung,gts4l-cold-thermal" },
+	{ }
+};
+static struct platform_driver gts4l_cold_driver = {
+	.probe = gts4l_cold_probe,
+	.remove = gts4l_cold_remove,
+	.driver = {
+		.name = "gts4l-cold-thermal",
+		.of_match_table = gts4l_cold_match,
+		.suppress_bind_attrs = true,
+	},
+};
+module_platform_driver(gts4l_cold_driver);
+MODULE_LICENSE("GPL v2");
+''')
+p=thermal/"Makefile"
+assert "gts4l-cold-thermal.o" not in p.read_text()
+p.write_text(p.read_text()+"\nobj-$(CONFIG_SEC_GTS4LWIFI_PROJECT) += gts4l-cold-thermal.o\n")
+(dest/"m14d2b2b-floor-test.c").write_text(r'''#include <assert.h>
+#include <stdio.h>
+#include "gts4l-cold-policy.h"
+int main(void)
+{
+	assert(gts4l_cold_floor(300000,2000000,1248000)==1248000);
+	assert(gts4l_cold_floor(300000,1000000,1248000)==1000000);
+	assert(gts4l_cold_floor(1500000,2000000,1248000)==1500000);
+	assert(gts4l_cold_floor(300000,1248000,1248000)==1248000);
+	assert(gts4l_cold_floor(300000,300000,1248000)==300000);
+	puts("M14d2b2b CPU floor: 5/5 host cases passed");
+	return 0;
+}
+''')
+print("M14d2b2b regulator release clamping verified; native cold voltage and CPU floor trial generated")
+PY
+cc -Wall -Wextra -Werror -I"$donor/drivers/thermal" "$dest/m14d2b2b-floor-test.c" -o "$dest/m14d2b2b-floor-test"
+"$dest/m14d2b2b-floor-test" | tee "$dest/m14d2b2b-floor-test.log"
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
 config SEC_GTS4LWIFI_PROJECT
@@ -3158,12 +3450,12 @@ scripts/config --file "$out/.config" \
     --enable USB_DWC3_DUAL_ROLE --enable USB_DWC3_MSM \
     --disable USB_DWC3_QCOM --disable USB_DWC3_OF_SIMPLE \
     --enable HWMON --enable IIO --enable REGMAP_SPMI \
-    --enable THERMAL --enable THERMAL_OF --enable THERMAL_TSENS --enable HOTPLUG_CPU \
+    --enable THERMAL --enable THERMAL_OF --enable THERMAL_TSENS --enable HOTPLUG_CPU --enable CPU_FREQ \
     --enable IKCONFIG --enable IKCONFIG_PROC --enable ZRAM \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14d2b2a"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14d2b2b"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -4189,6 +4481,34 @@ for dtb in sorted(dest.glob("*.dtb")):
         w.writerows(rows)
     assert parse(dtb)==final14d2b1
     print("M14d2b2a",dtb.name,"3 cold restriction rails audited; all 20 TSENS; enable <=5C, release >10C; no votes activated")
+    # Independent sibling device: preserve the original policy node and
+    # regulator handles unchanged; no dummy regulator or voltage aliases.
+    cold=thermal_path.rsplit("/",1)[0]+"/gts4l-cold-thermal"
+    assert cold not in final14d2b1
+    names=[z.rsplit("/",1)[1] for z in sorted(zones,key=lambda z:zones[z][0])]
+    assert len(names)==len(set(names))==20
+    new(cold)
+    put(cold,"compatible","samsung,gts4l-cold-thermal",typ="s")
+    put(cold,"vdd-dig-supply",cells(v["vdd-dig-supply"])[0])
+    put(cold,"vdd-gfx-supply",cells(v["vdd-gfx-supply"])[0])
+    put(cold,"polling-delay",100)
+    put(cold,"samsung,cold-enable-millicelsius",5000)
+    put(cold,"samsung,cold-release-millicelsius",10000)
+    put(cold,"samsung,dig-floor-level",256)
+    put(cold,"samsung,gfx-corner",5)
+    put(cold,"samsung,cpu-floor-khz",1248000)
+    put(cold,"samsung,thermal-zone-names",*names,typ="s")
+    final14d2b2b=parse(dtb)
+    assert set(final14d2b2b)==set(final14d2b1)|{cold}
+    assert all(final14d2b2b[p]==v for p,v in final14d2b1.items())
+    cp=final14d2b2b[cold]
+    assert cp["vdd-dig-supply"]==v["vdd-dig-supply"] and cp["vdd-gfx-supply"]==v["vdd-gfx-supply"]
+    assert cp["samsung,thermal-zone-names"]==b"".join(n.encode()+b"\0" for n in names)
+    with (dest/(dtb.stem+".m14d2b2b.dtc.log")).open("w") as err:
+        subprocess.run(["dtc","-I","dtb","-O","dts","-o",str(target),str(dtb)],stderr=err,check=True)
+        subprocess.run(["dtc","-I","dts","-O","dtb","-o",str(dtb),str(target)],stderr=err,check=True)
+    assert parse(dtb)==final14d2b2b,(dtb,"M14d2b2b DT roundtrip changed properties")
+    print("M14d2b2b",dtb.name,"cold controller trial: 20 original zones; DIG 256; GFX 5; CPU 1248000 kHz")
     print("M11",dtb.name,"redirects",len(m11changes),"unmapped activated-provider references",len(m11unmapped),"active",sum(x[3].startswith("ACTIVE") for x in m11unmapped))
 
     report.extend((dtb.name,*x) for x in changes)
@@ -4248,6 +4568,9 @@ EOF
 cat > "$dest/M14D2B2A-BOOT-GATE.txt" <<'EOF'
 NOT FLASHABLE. Source and DT audit verifies original all-TSENS 5C enable / >10C release, PM8998 S1 RPM floor level 256, GPU CPR corner 5, and CPU minimum frequency 1248000 kHz. Original release values are 0,1,0 respectively; RPM provider constraint starts at level 16. No votes activated. Host policy test checks exact boundaries, unknown startup and invalid-sample release prevention. Native SCM service 1 command 8 atomic interface exists in source, but secure-device check and firmware availability/runtime semantics, Samsung reset counters/debug upload, and emergency fallback are unresolved; no secure call issued. CPU minimum frequency arbitration, provider probe and release semantics require further validation before activation. Existing critical shutdown and hotplug trial retained. Do not boot.
 EOF
+cat > "$dest/M14D2B2B-BOOT-GATE.txt" <<'EOF'
+NOT FLASHABLE. Trial cold controller uses original 20 TSENS names and 5C/>10C policy, regulator consumers for DIG RPM floor 256 and GFX CPR corner 5, original release requests 0 (core clamps to 16) and 1, CPU minimum 1248000 kHz capped by current policy maximum. Failed votes retried, successful partial votes retained, CPU floor requested only after both rail requests succeed, incomplete data cannot release cold policy. Independent probe so missing cold providers do not block hotplug. No SCM reset invocation added; original native critical shutdown trial remains. Regulator provider binding/probe and actual RPM/CPR votes, CPU frequency notifier ordering/rounding and void cpufreq_update_policy result, startup unknown state, concurrency, suspend and shutdown behavior, actual sensor operation, hardware limits, PMIC alarm and ADC-TM remain boot blockers. No hardware charging or boot test authorized.
+EOF
 # Refresh source manifest to include the actual activated DTS files.
 git add -A
 git diff --cached --stat > "$dest/source-diff-stat.txt"
@@ -4297,6 +4620,10 @@ printf 'M13c.2 section mismatch gate PASSED\n'
 # Validate the independently rebuilt binary and its embedded config.
 "${CROSS_COMPILE}readelf" -h "$out/vmlinux" > "$dest/m7-elf-header.txt"
 "${CROSS_COMPILE}nm" --defined-only "$out/vmlinux" > "$dest/m7-linked-symbols.txt"
+grep -Fxq 'CONFIG_CPU_FREQ=y' "$out/.config"
+test -s "$out/drivers/thermal/gts4l-cold-thermal.o"
+grep -Eq '[[:space:]]gts4l_cold_work$' "$dest/m7-linked-symbols.txt"
+printf 'M14d2b2b native cold controller linked\n'
 grep -Fxq 'CONFIG_HOTPLUG_CPU=y' "$out/.config"
 test -s "$out/drivers/thermal/gts4l-core-thermal.o"
 grep -Eq '[[:space:]]gts4l_core_work$' "$dest/m7-linked-symbols.txt"
@@ -4365,5 +4692,5 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M14d2b2a.
+# No AK3 installer or boot image is produced at M14d2b2b.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
