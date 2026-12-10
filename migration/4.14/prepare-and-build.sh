@@ -99,7 +99,7 @@ mkdir -p "$out"
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
     printf 'persistent_source_root=%s\npersistent_source_fs=%s\nram_work_root=%s\n' "$source_root" "$source_fs" "$work"
-    printf 'device=SM-T830\nstage=M17b\nstatus=Headless graphics initcall isolation, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M17c\nstatus=Early ARM64 persistent checkpoint diagnostic, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -227,6 +227,96 @@ edit("drivers/power/reset/msm-poweroff.c", "static void enable_emergency_dload_m
 edit("drivers/power/reset/msm-poweroff.c", "#ifdef CONFIG_RANDOMIZE_BASE\n\n/* interface for exporting attributes */", "#ifdef CONFIG_QCOM_DLOAD_MODE\n\n/* interface for exporting attributes */")
 edit("drivers/power/reset/msm-poweroff.c", "#if defined(CONFIG_RANDOMIZE_BASE) && defined(CONFIG_QCOM_DLOAD_MODE)\nstatic ssize_t attr_show", "#ifdef CONFIG_QCOM_DLOAD_MODE\nstatic ssize_t attr_show")
 edit("drivers/power/reset/msm-poweroff.c", "#endif /* CONFIG_RANDOMIZE_BASE */\n\nstatic int msm_reboot_call", "#endif /* CONFIG_QCOM_DLOAD_MODE */\n\nstatic int msm_reboot_call")
+# M17c: primary CPU checkpoints using only the already reserved Samsung
+# ramoops console record. Do not import Samsung's ARM64 entry implementation.
+# Keep graphics enabled as in M17a; markers are a diagnostic-only source edit.
+# The pre-MMU writes are guarded by physical base, EL, MMU/cache state and
+# FDT-pointer proximity. They overwrite only the first 20 bytes of the
+# console record, not the panic, ftrace or pmsg records.
+p = root / "arch/arm64/kernel/head.S"
+s = p.read_text()
+macro = r"""
+	.macro gts4l_m17c_checkpoint stage, fdtreg
+	/* Do not touch boot arguments, callee-saved registers, SP or LR. */
+	mrs	x9, CurrentEL
+	cmp	x9, #8
+	b.eq	91f
+	cmp	x9, #4
+	b.ne	99f
+	mrs	x9, sctlr_el1
+	b	92f
+91:	mrs	x9, sctlr_el2
+92:	tbnz	x9, #0, 99f		// MMU on: no physical access
+	tbnz	x9, #2, 99f		// data cache on: no physical access
+	adrp	x9, __PHYS_OFFSET
+	mov	x10, #0x80000000
+	cmp	x9, x10
+	b.ne	99f
+	/* Refuse if the FDT pointer is near the reserved console area. */
+	mov	x10, #0x84d00000
+	cmp	\fdtreg, x10
+	b.lo	93f
+	mov	x10, #0x85000000
+	cmp	\fdtreg, x10
+	b.lo	99f
+93:	movz	x9, #0x84f4, lsl #16
+	str	wzr, [x9]		// invalidate header during update
+	mov	w10, #8
+	str	w10, [x9, #4]		// ring start
+	str	w10, [x9, #8]		// ring size
+	movz	w10, #0x314d
+	movk	w10, #0x4337, lsl #16	// M17C
+	str	w10, [x9, #12]
+	movz	w10, #0x303a
+	movk	w10, #(0x0a30 + \stage), lsl #16	// :0N newline
+	str	w10, [x9, #16]
+	dsb	sy
+	movz	w10, #0x4244
+	movk	w10, #0x4347, lsl #16	// DBGC
+	str	w10, [x9]
+	dsb	sy
+99:
+	.endm
+"""
+def m17c_replace(old,new):
+    global s
+    assert s.count(old)==1,(old,s.count(old))
+    s=s.replace(old,new,1)
+m17c_replace("ENTRY(stext)\n\tbl\tpreserve_boot_args",macro+"\nENTRY(stext)\n\tgts4l_m17c_checkpoint 1, x0\n\tbl\tpreserve_boot_args\n\tgts4l_m17c_checkpoint 2, x21")
+m17c_replace("\tbl\tel2_setup\t\t\t// Drop to EL1, w0=cpu_boot_mode\n\tadrp\tx23", "\tbl\tel2_setup\t\t\t// Drop to EL1, w0=cpu_boot_mode\n\tgts4l_m17c_checkpoint 3, x21\n\tadrp\tx23")
+m17c_replace("\tbl\t__create_page_tables\n\t/*", "\tbl\t__create_page_tables\n\tgts4l_m17c_checkpoint 4, x21\n\t/*")
+m17c_replace("\tbl\t__cpu_setup\t\t\t// initialise processor\n\tb\t__primary_switch", "\tbl\t__cpu_setup\t\t\t// initialise processor\n\tgts4l_m17c_checkpoint 5, x21\n\tb\t__primary_switch")
+p.write_text(s)
+# After MMU enable, use the native early mapping facility rather than
+# physical addressing. Continue only if the immediately preceding marker
+# is intact; this avoids overwriting unrelated previous console records.
+p = root / "arch/arm64/kernel/setup.c"
+s = p.read_text()
+m17c_replace("#include <asm/mmu_context.h>", "#include <asm/mmu_context.h>\n#include <asm/early_ioremap.h>")
+m17c_replace("void __init setup_arch(char **cmdline_p)\n{",r"""
+static void __init gts4l_m17c_checkpoint(unsigned int stage)
+{
+	u32 *p = early_memremap(0x84f40000, 20);
+	u32 previous = 0x0a30303a | ((stage - 1) << 16);
+
+	if (!p)
+		return;
+	if (READ_ONCE(p[0]) == 0x43474244 &&
+	    READ_ONCE(p[1]) == 8 && READ_ONCE(p[2]) == 8 &&
+	    READ_ONCE(p[3]) == 0x4337314d &&
+	    READ_ONCE(p[4]) == previous) {
+		WRITE_ONCE(p[4], 0x0a30303a | (stage << 16));
+		__flush_dcache_area(p, 20);
+		dsb(sy);
+	}
+	early_memunmap(p, 20);
+}
+
+void __init setup_arch(char **cmdline_p)
+{""")
+m17c_replace("\tearly_ioremap_init();\n\n\tsetup_machine_fdt(__fdt_pointer);", "\tearly_ioremap_init();\n\tgts4l_m17c_checkpoint(6);\n\n\tsetup_machine_fdt(__fdt_pointer);\n\tgts4l_m17c_checkpoint(7);")
+m17c_replace("\tarm64_memblock_init();\n\n\tpaging_init();", "\tarm64_memblock_init();\n\tgts4l_m17c_checkpoint(8);\n\n\tpaging_init();\n\tgts4l_m17c_checkpoint(9);")
+p.write_text(s)
 # QDSS gadget belongs to the existing endpoint owner.
 edit("drivers/usb/gadget/function/u_qdss.c", "struct f_qdss *qdss = data_ep->driver_data;", "struct f_qdss *qdss = data_ep->driver_data;\n\tstruct usb_gadget *gadget = qdss->gadget;")
 edit("drivers/usb/gadget/function/u_qdss.c", "struct f_qdss *qdss = ep->driver_data;\n\tint res = 0;", "struct f_qdss *qdss = ep->driver_data;\n\tstruct usb_gadget *gadget = qdss->gadget;\n\tint res = 0;")
@@ -6303,7 +6393,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m17b"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m17c"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -6469,41 +6559,6 @@ done
 printf 'M17a original ramoops physical layout verified in all three candidate DTBs\n'
 cat > "$dest/M17A-DIAGNOSTIC-GATE.txt" <<'EOF'
 NOT FLASHABLE AS DELIVERED. First physical M16b1 boot rebooted before animation; recovery last_kmsg contained recovery bootloader log, recovery dmesg was 4.4, pstore empty. This trial disables KASLR via Kconfig (including dependent relocation/module settings as resolved by Kconfig) and adds verbose initcall logging using CMDLINE_EXTEND, not FORCE. Only donor source change for M17a is a compile-guard correction in msm-poweroff.c: DLOAD sysfs helper declarations and definitions follow QCOM_DLOAD_MODE independently of RANDOMIZE_BASE. KASLR-specific IMEM code retains its existing guards. No RAM logging region changes, no watchdog or thermal protection changes, no memory-management changes. A diagnostic trial, not a production security setting. If it still fails without logs, investigate bootloader handoff, early persistent instrumentation and reserved-memory ownership. Restore baseline KASLR before normal use. Do not assume verbose logging can capture a crash before ramoops registration. Repackage only using verified original backup, fresh payload checksums and matching AVB metadata; preserve known-good rollback and recovery.
-EOF
-# M17b: retain M17a and use the donor's native initcall blacklist.
-# Do not remove drivers or alter their dependencies, clock providers, or DT.
-cp "$out/.config" "$dest/m17b-before.config"
-scripts/config --file "$out/.config" \
-    --set-str CMDLINE "ignore_loglevel initcall_debug printk.time=1 initcall_blacklist=mdss_mdp_driver_init,mdss_dsi_driver_init,mdss_dsi_ctrl_driver_init,mdss_fb_init,mdss_dp_init,hdmi_tx_drv_init,kgsl_core_init,kgsl_3d_init"
-make O="$out" HOSTCC="gcc -fcommon" olddefconfig
-python3 - "$out" "$dest" <<'PY'
-from pathlib import Path
-import re,sys
-out,dest=map(Path,sys.argv[1:])
-def cfg(p):
-    d={}
-    for line in p.read_text().splitlines():
-        m=re.fullmatch(r"CONFIG_(\w+)=(.*)",line)
-        if m: d[m[1]]=m[2]
-        m=re.fullmatch(r"# CONFIG_(\w+) is not set",line)
-        if m: d[m[1]]="n"
-    return d
-before=cfg(dest/"m17b-before.config")
-after=cfg(out/".config")
-cmd="ignore_loglevel initcall_debug printk.time=1 initcall_blacklist=mdss_mdp_driver_init,mdss_dsi_driver_init,mdss_dsi_ctrl_driver_init,mdss_fb_init,mdss_dp_init,hdmi_tx_drv_init,kgsl_core_init,kgsl_3d_init"
-assert after.get("CMDLINE")=='"'+cmd+'"'
-assert after.get("CMDLINE_EXTEND")=="y"
-assert after.get("CMDLINE_FORCE")!="y"
-assert after.get("KALLSYMS")=="y"
-assert after.get("RANDOMIZE_BASE")=="n"
-changes=[(k,before.get(k,"absent"),after.get(k,"absent")) for k in sorted(set(before)|set(after)) if before.get(k)!=after.get(k)]
-assert [k for k,_,_ in changes]==["CMDLINE"],changes
-(dest/"m17b-config-diff.tsv").write_text("option\tbefore\tafter\n"+"\n".join("\t".join(row) for row in changes)+"\n")
-(dest/"m17b-initcall-blacklist.txt").write_text("\n".join(cmd.split("initcall_blacklist=",1)[1].split(","))+"\n")
-print("M17b config gate PASSED: only CMDLINE differs from M17a; built-in command bytes:",len(cmd))
-PY
-cat > "$dest/M17B-HEADLESS-GATE.txt" <<'EOF'
-NOT FLASHABLE AS DELIVERED. M17a physical trial remained at Samsung bootloader splash and ADB never appeared. Native initcall_blacklist skips registration of MDSS MDP, DSI, DSI controller, framebuffer, DP and HDMI drivers (if linked), and KGSL core and 3D drivers. Retain KASLR-off and verbose logging from M17a. No source changes or driver Kconfig changes for this trial; only built-in command line differs. Clock, PLL, SMMU, ION, USB, storage, watchdog and thermal drivers remain enabled; some graphics-adjacent initialization may still occur. Android services may fail without graphics. A successful headless boot or ADB appearance narrows the failure, but a failure without logs is inconclusive. Check actual bootloader command-line length plus built-in prefix is below the donor's 2048-byte limit before flashing; retain bootloader arguments. Recover pstore and previous logs immediately after trial; restore original boot image if needed.
 EOF
 # Publish requested configuration separately, before any compiler normalization.
 cp "$out/.config" "$dest/requested-kernel.config"
@@ -8005,30 +8060,6 @@ if grep -Eq '[[:space:]]__ksymtab_spm_regulator_init$' "$dest/m7-linked-symbols.
 fi
 printf 'M13c.2 SPM init function retained; exported symbol absent\n'
 cp "$out/System.map" "$dest/System.map"
-# M17b: ensure blacklist names are real linked initcall entries, not guesses.
-python3 - "$dest" <<'PY'
-from pathlib import Path
-import sys
-d=Path(sys.argv[1])
-syms={line.split()[-1] for line in (d/"System.map").read_text().splitlines() if len(line.split())>=3}
-config=(d/"kernel.config").read_text().splitlines()
-names=(d/"m17b-initcall-blacklist.txt").read_text().splitlines()
-optional={"mdss_dp_init":"CONFIG_FB_MSM_MDSS_DP_PANEL=y","hdmi_tx_drv_init":"CONFIG_FB_MSM_MDSS_HDMI_PANEL=y"}
-rows=[]
-for name in names:
-    required=name not in optional or optional[name] in config
-    linked=name in syms
-    initcall=any(s.startswith("__initcall_"+name) for s in syms)
-    if required:
-        assert linked and initcall,(name,linked,initcall)
-    if linked:
-        assert initcall,(name,"linked but not an initcall")
-    rows.append((name,str(required),str(linked),str(initcall)))
-    print("M17b blacklist:",*rows[-1])
-(d/"m17b-linked-initcalls.tsv").write_text("initcall\trequired\tlinked\tinitcall_entry\n"+"\n".join("\t".join(row) for row in rows)+"\n")
-print("M17b linked initcall gate PASSED")
-PY
-
 # Extract the embedded gzip stream directly, with CRC/EOF and both
 # kernel magic markers verified. The old tail|zcat script emitted EPIPE
 # when zcat stopped reading after the embedded member.
@@ -8539,5 +8570,34 @@ PY
 cat > "$dest/M16B1-BOOT-GATE.txt" <<'EOF'
 NOT FLASHABLE. Device-specific offline tool validates the verified 64 MiB boot backup, original v0 header, kernel/ramdisk hashes, AVB footer bounds and candidate checksum. Prints original and candidate DTB identity cells plus AVB algorithm type. Optional explicit reconstruction writes only an unsealed body with verified legacy SHA1 boot ID convention. No footer reuse, AVB signing, vbmeta alteration, boot partition writes or installer. Actual original backup not available to CI; device-specific validation must run on host. Confirm live board IDs, original AVB metadata, independently usable recovery path and hardware safety before creating a flashable test image.
 EOF
-# No AK3 installer or flashable boot image is produced at M17b.
+# M17c: check the actual image's ARM64 header and expected physical extent.
+# The physical marker must not overlap the decompressed kernel/BSS.
+python3 - "$dest" <<'PY'
+from pathlib import Path
+import gzip,struct,sys
+d=Path(sys.argv[1])
+raw=gzip.decompress((d/"Image.gz").read_bytes())
+assert raw[56:60]==b"ARM\x64"
+off,size,flags=struct.unpack_from("<QQQ",raw,8)
+assert off==0x80000,(hex(off),"unexpected TEXT_OFFSET")
+assert size>=len(raw),(size,len(raw))
+assert flags==0xa,hex(flags)
+assert 0x80000000+off+size<=0x84f00000,("kernel extent overlaps logging region",hex(size))
+(d/"m17c-image-layout.txt").write_text("Expected physical base 0x80000000\nARM64 text offset 0x%x\nImage size 0x%x\nFlags 0x%x\nExpected kernel extent end 0x%x\nRamoops console record 0x84f40000\n"%(off,size,flags,0x80000000+off+size))
+print("M17c expected image extent gate PASSED",hex(0x80000000+off+size))
+PY
+cat > "$dest/M17C-EARLY-CHECKPOINTS.txt" <<'EOF'
+NOT FLASHABLE AS DELIVERED. M17a and M17b both hung at the Samsung splash with no ADB. Re-enable all primary display/GPU initcalls; retain M17a KASLR-off and logging. Diagnostic only: ARM64 head.S writes one eight-byte text checkpoint and the normal DBGC header into the first 20 bytes of the pre-existing ramoops console record at 0x84f40000. Physical writes only with expected 0x80000000 kernel base, EL1/EL2, MMU/data cache off and FDT pointer not near the record. C checkpoints use early_memremap and update only the previous valid checkpoint. All three DTBs retain the known 1 MiB original ramoops layout. This deliberately replaces old console record metadata/data prefix; do not use for production. It assumes the original physical memory layout and reset retention; a missing marker is inconclusive. No firmware, bootloader, watchdog, thermal, memory management, or other driver changes. The last retained marker identifies the latest completed checkpoint, not necessarily the exact failing instruction. Recovery may overwrite or lose the record; retrieve pstore immediately. Marker progression:
+01 primary entry
+02 boot args preserved
+03 EL setup returned
+04 initial page tables created
+05 CPU setup returned, before MMU switch
+06 setup_arch early fixmap and early_ioremap initialized (MMU on)
+07 FDT setup returned
+08 arm64_memblock_init returned
+09 paging_init returned
+If normal ramoops later registers, ordinary console messages may supersede the marker.
+EOF
+# No AK3 installer or flashable boot image is produced at M17c.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
