@@ -157,25 +157,21 @@ jobs:
           printf 'AnyKernel3 template: %s\n' "$AK3_REV" >> "$GITHUB_STEP_SUMMARY"
           printf 'Flashable package: %s\n' "$package" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload flashable AnyKernel3 package
-        uses: actions/upload-artifact@v4
+      - name: Upload directly flashable AnyKernel3 ZIP (no outer archive)
+        uses: actions/upload-artifact@v7
         with:
-          name: TabS4-SM-T830-Stage8G-AK3-${{ github.run_number }}-${{ github.run_attempt }}
-          path: |
-            ${{ env.ARTIFACT_ROOT }}/${{ github.run_id }}-${{ github.run_attempt }}/TabS4-Stage8G-SM-T830-*.zip
-            ${{ env.ARTIFACT_ROOT }}/${{ github.run_id }}-${{ github.run_attempt }}/TabS4-Stage8G-SM-T830-*.zip.sha256
+          path: ${{ env.ARTIFACT_ROOT }}/${{ github.run_id }}-${{ github.run_attempt }}/TabS4-Stage8G-SM-T830-${{ github.run_number }}-${{ github.run_attempt }}.zip
+          archive: false
           if-no-files-found: error
-          compression-level: 0
           retention-days: 7
 
       - name: Upload verified kernel artifacts to GitHub
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: TabS4-SM-T830-Stage8G-raw-${{ github.run_number }}-${{ github.run_attempt }}
           path: |
             ${{ env.ARTIFACT_ROOT }}/${{ github.run_id }}-${{ github.run_attempt }}/
             !${{ env.ARTIFACT_ROOT }}/${{ github.run_id }}-${{ github.run_attempt }}/TabS4-Stage8G-SM-T830-*.zip
-            !${{ env.ARTIFACT_ROOT }}/${{ github.run_id }}-${{ github.run_attempt }}/TabS4-Stage8G-SM-T830-*.zip.sha256
           if-no-files-found: error
           compression-level: 1
           retention-days: 7
