@@ -3964,8 +3964,8 @@ static inline int gts4l_alarm_trip(unsigned int gen2_v1,
 
 	if (threshold > 3 || stage < 1 || stage > 3)
 		return -1;
-	return (gen2_v1 ? newer[stage - 1] : 105000 + (stage - 1) * 20000)
-		+ threshold * 5000;
+	return (gen2_v1 ? newer[stage - 1] : 105000 + ((int)stage - 1) * 20000)
+		+ (int)threshold * 5000;
 }
 static inline unsigned int gts4l_alarm_stage(unsigned int gen2,
 	unsigned int status)
