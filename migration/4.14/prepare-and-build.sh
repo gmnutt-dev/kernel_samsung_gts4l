@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M15b\nstatus=Native donor production memory configuration alignment, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M15c\nstatus=Native Android ABI source configuration and linked binary inventory, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -6249,7 +6249,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m15b"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m15c"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -7887,6 +7887,131 @@ diff -u "$dest/requested-kernel.config" "$dest/kernel.config" > "$dest/m9-config
 cmp "$dest/kernel.config" "$dest/m7-embedded.config"
 if grep -Fxq "CONFIG_LTO_CLANG=y" "$dest/kernel.config"; then exit 1; fi
 printf "M9 effective config matches embedded binary\n"
+# M15c: verify native Android-facing config and compiled ABI surfaces.
+# This is a compatibility inventory, not a claim of Android 17 compliance.
+python3 - "$donor" "$samsung" "$out" "$dest" <<'PY'
+from pathlib import Path
+import csv,re,sys
+root,old,out,dest=map(Path,sys.argv[1:])
+def config(p):
+    d={}
+    for line in p.read_text(errors="replace").splitlines():
+        m=re.fullmatch(r"CONFIG_(\w+)=(.*)",line)
+        if m: d[m[1]]=m[2]
+        m=re.fullmatch(r"# CONFIG_(\w+) is not set",line)
+        if m: d[m[1]]="n"
+    return d
+def tsv(name,header,rows):
+    with (dest/name).open("w") as f:
+        w=csv.writer(f,delimiter="\t",lineterminator="\n")
+        w.writerow(header)
+        w.writerows(rows)
+cfg=config(dest/"m7-embedded.config")
+orig=config(old/"arch/arm64/configs/gts4lwifi_defconfig")
+native=config(dest/"m15b-donor-resolved.config")
+opts={
+ "process":["COMPAT","COMPAT_VDSO","SECCOMP","SECCOMP_FILTER","CHECKPOINT_RESTORE","MEMFD_CREATE","ASHMEM","PID_NS"],
+ "binder":["ANDROID_BINDER_IPC","ANDROID_BINDERFS","ANDROID_BINDER_DEVICES"],
+ "network_bpf":["BPF","BPF_SYSCALL","BPF_JIT","BPF_JIT_ALWAYS_ON","CGROUP_BPF","BPF_EVENTS","BPF_STREAM_PARSER","NET_CLS_BPF","NET_ACT_BPF"],
+ "pressure":["CGROUPS","MEMCG","MEMCG_SWAP","MEMCG_SWAP_ENABLED","PSI","PSI_DEFAULT_DISABLED","PROCESS_RECLAIM","ANDROID_LOW_MEMORY_KILLER","ANDROID_LOW_MEMORY_KILLER_TNG"],
+ "security":["SECURITY","SECURITY_SELINUX","SECURITY_SELINUX_BOOTPARAM","SECURITY_SELINUX_DEVELOP","AUDIT","AUDITSYSCALL","SECURITY_SELINUX_DISABLE"],
+ "storage":["BLK_DEV_DM","DM_CRYPT","DM_VERITY","DM_DEFAULT_KEY","FS_ENCRYPTION","EXT4_ENCRYPTION","F2FS_FS_ENCRYPTION","FS_VERITY","EXT4_FS","F2FS_FS","EXFAT_FS","EROFS_FS"],
+ "graphics":["ION","ION_LEGACY","DMA_SHARED_BUFFER","DMABUF_HEAPS","SYNC_FILE","QCOM_KGSL","QCOM_KGSL_OLD_BINARIES_COMPAT"],
+}
+rows=[]
+for group,keys in opts.items():
+    for k in keys:
+        rows.append((group,k,orig.get(k,"unspecified"),native.get(k,"absent"),cfg.get(k,"absent")))
+        print("M15c config",group,k,cfg.get(k,"absent"))
+tsv("m15c-android-config.tsv",["group","option","Samsung_defconfig","donor_resolved","migration_embedded"],rows)
+# Gate only features known to be enabled in the proven baseline.
+for k in ("ANDROID_BINDER_IPC","ANDROID_BINDERFS","CGROUPS","MEMCG","MEMCG_SWAP","PSI","ZRAM","PROCESS_RECLAIM"):
+    assert cfg.get(k)=="y",(k,cfg.get(k))
+checks={
+ "include/uapi/linux/capability.h":["CAP_LAST_CAP","CAP_AUDIT_READ","CAP_PERFMON","CAP_BPF","CAP_CHECKPOINT_RESTORE"],
+ "security/selinux/include/classmap.h":['"capability2"','"bpf"','"perfmon"','"checkpoint_restore"'],
+ "include/uapi/linux/bpf.h":["BPF_MAP_TYPE_HASH","BPF_MAP_TYPE_ARRAY","BPF_MAP_TYPE_LPM_TRIE","BPF_MAP_TYPE_RINGBUF","BPF_PROG_TYPE_CGROUP_SKB","BPF_PROG_TYPE_CGROUP_SOCK_ADDR","BPF_OBJ_GET_INFO_BY_FD","BPF_LINK_CREATE"],
+ "kernel/bpf/syscall.c":["SYSCALL_DEFINE3(bpf","case BPF_OBJ_GET_INFO_BY_FD"],
+ "include/uapi/linux/android/binder.h":["BINDER_VERSION","BINDER_GET_NODE_INFO_FOR_REF","BINDER_ENABLE_ONEWAY_SPAM_DETECTION","BINDER_FREEZE"],
+ "include/uapi/linux/android/binderfs.h":["BINDER_CTL_ADD"],
+ "drivers/android/binderfs.c":["init_binderfs","binder-control","register_filesystem(&binder_fs_type)"],
+ "include/uapi/linux/fs.h":["FS_IOC_ADD_ENCRYPTION_KEY","FS_IOC_REMOVE_ENCRYPTION_KEY","FS_IOC_GET_ENCRYPTION_POLICY_EX","FSCRYPT_POLICY_V2"],
+ "include/uapi/linux/fscrypt.h":["FS_IOC_ADD_ENCRYPTION_KEY","FS_IOC_REMOVE_ENCRYPTION_KEY","FS_IOC_GET_ENCRYPTION_POLICY_EX","FSCRYPT_POLICY_V2"],
+ "fs/crypto/keyring.c":["fscrypt_ioctl_add_key","fscrypt_ioctl_remove_key"],
+ "fs/ext4/ioctl.c":["FS_IOC_ADD_ENCRYPTION_KEY","FS_IOC_GET_ENCRYPTION_POLICY_EX"],
+ "fs/f2fs/file.c":["FS_IOC_ADD_ENCRYPTION_KEY","FS_IOC_GET_ENCRYPTION_POLICY_EX"],
+ "fs/proc/task_mmu.c":["RssAnon","RssFile","RssShmem","SwapPss","Pss_Anon","Pss_File"],
+ "mm/memcontrol.c":['.name = "high"','.name = "max"','.name = "swap.max"','.name = "oom_control"','.name = "pressure_level"','.name = "reclaim"'],
+ "drivers/dma-buf/Kconfig":["config DMABUF_HEAPS","config SYNC_FILE"],
+}
+evidence=[]
+for rel,terms in checks.items():
+    for label,tree in (("Samsung_4.4",old),("donor_4.14",root)):
+        p=tree/rel
+        lines=p.read_text(errors="replace").splitlines() if p.is_file() else []
+        for term in terms:
+            hits=[str(i)+":"+l.strip() for i,l in enumerate(lines,1) if term in l]
+            evidence.append((label,rel,term,p.is_file(),len(hits),"; ".join(hits[:6])))
+tsv("m15c-android-source-abi.tsv",["tree","path","term","file_exists","match_count","evidence"],evidence)
+sym={line.split()[-1] for line in (dest/"m7-linked-symbols.txt").read_text().splitlines() if len(line.split())>=3}
+groups={
+ "binder":["binder_init","init_binderfs"],
+ "bpf":["sys_bpf","__arm64_sys_bpf","__se_sys_bpf","bpf_prog_get","bpf_map_get"],
+ "pressure":["psi_trigger_create","psi_proc_init"],
+ "fscrypt":["fscrypt_ioctl_add_key","fscrypt_ioctl_remove_key","fscrypt_ioctl_get_policy_ex"],
+ "security":["cap_capable","security_capable","selinux_capable"],
+}
+linkrows=[]
+for group,names in groups.items():
+    for name in names:
+        present=name in sym
+        linkrows.append((group,name,present))
+        print("M15c linked",group,name,"present" if present else "not exact symbol")
+tsv("m15c-linked-abi.tsv",["group","symbol","exact_linked_symbol"],linkrows)
+assert {"init_binderfs","psi_trigger_create"} <= sym
+for rel in ("drivers/android/binder.o","drivers/android/binderfs.o","kernel/sched/psi.o"):
+    assert (out/rel).is_file(),rel
+(dest/"M15C-ANDROID-ABI-GATE.txt").write_text(
+    "NOT FLASHABLE. Native Android ABI source/config/link inventory only, no new kernel patches.\n"
+    "CAP_LAST_CAP remains 37; actual LineageOS binary and policy requirements not established.\n"
+    "BPF commands/helpers, verifier behavior, fscrypt ioctls, vendor graphics ABI and SELinux permissions require runtime or exact userspace evidence.\n"
+    "Source matches and exact linked symbols are evidence of availability, not proof of correct behavior; absence can reflect inlining or alternate paths.\n"
+    "Probe existing working tablet before changing kernel capabilities, BPF or storage ABI. No writes to device data or settings in supplied probe.\n"
+    "All prior physical validation and boot blockers remain.\n")
+print("M15c native ABI inventory PASSED; BinderFS and PSI symbols linked; no CAP or BPF backport")
+PY
+# Android shell probe: read-only, run on the existing working ROM as well as
+# on any eventual test boot. No root request, no mounts, no tuning.
+cat > "$dest/m15c-device-abi-probe.sh" <<'SH'
+#!/system/bin/sh
+echo '=== kernel and ROM ==='
+uname -a
+for p in ro.product.device ro.build.version.release ro.build.version.sdk ro.build.fingerprint ro.vendor.build.version.sdk ro.product.first_api_level; do
+    printf '%s=' "$p"
+    getprop "$p"
+done
+echo '=== capabilities and policy ==='
+cat /proc/sys/kernel/cap_last_cap 2>&1
+getenforce 2>&1
+echo '=== mounts ==='
+grep -E ' (cgroup|cgroup2|binder|bpf|ext4|f2fs|erofs) ' /proc/mounts
+echo '=== ABI nodes ==='
+for p in /dev/binder /dev/hwbinder /dev/vndbinder /dev/binderfs /dev/ion /dev/dma_heap /sys/fs/bpf /proc/pressure /proc/self/reclaim /sys/block/zram0; do
+    ls -ld "$p" 2>&1
+done
+echo '=== memory and compression ==='
+for p in /proc/pressure/memory /proc/swaps /proc/sys/vm/swappiness /sys/block/zram0/comp_algorithm /sys/block/zram0/mm_stat; do
+    echo "$p"
+    cat "$p" 2>&1
+done
+echo '=== effective kernel configuration ==='
+if [ -r /proc/config.gz ]; then
+    zcat /proc/config.gz | grep -E '^(CONFIG_|# CONFIG_)(ANDROID_BINDER|BPF|CGROUP_BPF|MEMCG|PSI|ASHMEM|MEMFD|FS_ENCRYPTION|EXT4_ENCRYPTION|F2FS_FS_ENCRYPTION|DMABUF_HEAPS|ION|SECURITY_SELINUX|ZRAM|ZSMALLOC|PROCESS_RECLAIM|ANDROID_LOW_MEMORY_KILLER|SECCOMP)'
+else
+    echo '/proc/config.gz not readable'
+fi
+SH
+
 # Recheck all critical options after compiler normalization.
 while IFS="=" read -r opt state; do
     test "$state" = enabled
@@ -7910,5 +8035,5 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M15b.
+# No AK3 installer or boot image is produced at M15c.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
