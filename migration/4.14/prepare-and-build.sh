@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M13c.2\nstatus=SPM regulator init export correction and section mismatch gate, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M14a\nstatus=Samsung battery ADC and thermal policy audit, no activation, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -2055,7 +2055,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m13c2"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14a"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -2800,6 +2800,76 @@ for dtb in sorted(dest.glob("*.dtb")):
         subprocess.run(["dtc","-I","dts","-O","dtb","-o",str(dtb),str(target)],stderr=err,check=True)
     assert parse(dtb)==final13c,(dtb,"M13c DT roundtrip changed properties")
     print("M13c",dtb.name,"MSM8998 HDMI provider activated;",len(refshdmi),"references; original three supply entries retained")
+    # M14a: inventory the real Samsung PM8998 HC ADC and thermal paths.
+    # Never reinterpret hardware channel IDs using the older VADC binding.
+    def only_compat(c):
+        # compare complete strings, not prefixes
+        paths=[p for p,v in final13c.items() if c.encode() in v.get("compatible",b"").split(b"\0")]
+        assert len(paths)==1,(dtb,c,paths)
+        return paths[0]
+    bat=only_compat("samsung,sec-battery")
+    vadc=only_compat("qcom,qpnp-vadc-hc")
+    tm=only_compat("qcom,qpnp-adc-tm-hc")
+    bp=final13c[bat];vp=final13c[vadc];tp=final13c[tm]
+    vh=cells(vp["phandle"])[0];th=cells(tp["phandle"])[0]
+    assert cells(bp["qcom,sec-battery-vadc"])==[vh]
+    assert cells(tp["qcom,adc_tm-vadc"])==[vh]
+    assert cells(vp["reg"])==[0x3100,0x100] and cells(tp["reg"])==[0x3400,0x100]
+    assert cells(vp["qcom,adc-bit-resolution"])==[15]
+    assert cells(vp["qcom,adc-vdd-reference"])==[1875]
+    assert "io-channels" not in bp and "io-channel-names" not in bp
+    channels={cells(v["reg"])[0]:(p,v) for p,v in final13c.items() if p.rsplit("/",1)[0]==vadc and "reg" in v}
+    adc_rows=[]
+    for name,ch,label,table,src in [
+        ("adc-temp",0x54,"bat_therm","temp","thermal_source"),
+        ("adc-chg-temp",0x50,"chg_therm","chg_temp","chg_thermal_source"),
+        ("adc-blkt-temp",0x55,"blanket_therm","blkt_temp","blkt_thermal_source"),
+        ("adc-slave-chg-temp",0x53,"slave_therm","slave_chg_temp","slave_thermal_source")]:
+        p,v=channels[ch]
+        assert v["label"]==label.encode()+b"\0",(dtb,ch)
+        assert v["qcom,calibration-type"]==b"ratiometric\0"
+        assert cells(v["qcom,pre-div-channel-scaling"])==[0]
+        assert cells(v["qcom,decimation"])==[0] and cells(v["qcom,hw-settle-time"])==[2]
+        assert cells(v["qcom,fast-avg-setup"])==[0]
+        x=cells(bp["battery,"+table+"_table_adc"])
+        y=[n if n<2**31 else n-2**32 for n in cells(bp["battery,"+table+"_table_data"])]
+        assert len(x)==len(y)==23 and all(a<b for a,b in zip(x,x[1:]))
+        assert y==list(range(900,-201,-50))
+        assert cells(bp["battery,"+src])==[2 if src=="thermal_source" else 1]
+        for raw,temp in zip(x,y):
+            adc_rows.append((name,hex(ch),label,raw,temp,"raw HC code; mapping not activated"))
+    assert cells(bp["battery,adc_check_count"])==[5]
+    assert cells(bp["battery,temp_adc_type"])==[1]
+    assert cells(bp["battery,battery_check_type"])==[0]
+    assert cells(bp["battery,usb_thermal_source"])==[0]
+    assert cells(bp["battery,wpc_thermal_source"])==[0]
+    assert cells(bp["battery,coil_thermal_source"])==[0]
+    assert 0x56 not in channels and 0x84 not in channels
+    with (dest/(dtb.stem+".m14a-battery-thermistors.tsv")).open("w") as f:
+        w=csv.writer(f,delimiter="\t",lineterminator="\n")
+        w.writerow(["iio_consumer_name","legacy_channel","board_label","raw_adc","temperature_deci_c","status"])
+        w.writerows(adc_rows)
+    # Preserve the entire Samsung policy and inventory every relevant
+    # legacy provider reference, including non-battery clients.
+    with (dest/(dtb.stem+".m14a-battery-policy.tsv")).open("w") as f:
+        w=csv.writer(f,delimiter="\t",lineterminator="\n")
+        w.writerow(["property","original_bytes_hex"])
+        w.writerows((k,v.hex()) for k,v in sorted(bp.items()) if k.startswith("battery,"))
+    with (dest/(dtb.stem+".m14a-adc-consumers.tsv")).open("w") as f:
+        w=csv.writer(f,delimiter="\t",lineterminator="\n")
+        w.writerow(["consumer","property","provider","active"])
+        for path,props in final13c.items():
+            for key,v in props.items():
+                if key.endswith("-vadc") or key.endswith("-adc_tm"):
+                    if len(v)==4 and cells(v)[0] in (vh,th):
+                        w.writerow([path,key,"HC VADC" if cells(v)[0]==vh else "HC ADC-TM",active12(path)])
+    for mode in ("event","normal","lpm"):
+        for name,value in [("temp_highlimit_threshold",800),("temp_high_threshold",500),("temp_low_threshold",0)]:
+            assert cells(bp["battery,"+name+"_"+mode])==[value]
+    assert cells(bp["battery,chg_float_voltage"])==[4350]
+    assert cells(bp["battery,swelling_drop_float_voltage"])==[4150]
+    assert all(final13c[p]==m11before[p] for p in final13c if p==bat or p.startswith(vadc+"/") or p.startswith(tm+"/") or p in (vadc,tm))
+    print("M14a",dtb.name,"4 thermistor mappings identified; 92 calibration points; battery and HC ADC/ADC-TM policy unchanged")
     print("M11",dtb.name,"redirects",len(m11changes),"unmapped activated-provider references",len(m11unmapped),"active",sum(x[3].startswith("ACTIVE") for x in m11unmapped))
 
     report.extend((dtb.name,*x) for x in changes)
@@ -2837,6 +2907,9 @@ NOT FLASHABLE. M13c compiled successfully but emitted a missing Kbuild DTB outpu
 EOF
 cat > "$dest/M13C2-BOOT-GATE.txt" <<'EOF'
 NOT FLASHABLE. M13c.1 eliminated both build tooling errors and exposed the sole modpost mismatch: spm_regulator_init is __init but exported. M13c.2 removes the unnecessary export, retains built-in arch_initcall and original initialization ordering, inventories source references and requires zero section mismatch diagnostics plus absence of the export in linked symbols. Existing unrelated compiler warnings and physical hardware validation remain open.
+EOF
+cat > "$dest/M14A-BOOT-GATE.txt" <<'EOF'
+NOT FLASHABLE. M14a audits the original PM8998 HC VADC and ADC-TM providers and Samsung raw-code thermistor tables, records legacy provider consumers and checks preserved battery charging policy. No ADC binding is activated. Required battery, charger, blanket and slave thermistors use channel IDs 0x54,0x50,0x55,0x53. Native IIO provider must preserve HC register programming, calibration, conversion and raw code semantics. Legacy ADC-TM clients (thermal, ICNSS and others) need separate review. Battery ID and VBAT voltage paths are not assumed supported by this board's HC DT channels. ADC failure propagation into charging decisions remains a boot blocker. No battery/thermal limits changed.
 EOF
 # Refresh source manifest to include the actual activated DTS files.
 git add -A
@@ -2944,5 +3017,5 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M13c.2.
+# No AK3 installer or boot image is produced at M14a.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
