@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M14d2c3\nstatus=Native LMH reliability and current limiting trial, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M14d3a\nstatus=Native PMIC alarm and die temperature integration trial, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -3932,6 +3932,310 @@ print("M14d2c3 independent original REL/CRNT enables and IRQ initialization barr
 PY
 cc -Wall -Wextra -Werror -I"$donor/drivers/thermal" "$dest/m14d2c3-lmh-algorithm-test.c" -o "$dest/m14d2c3-lmh-algorithm-test"
 "$dest/m14d2c3-lmh-algorithm-test" | tee "$dest/m14d2c3-lmh-algorithm-test.log"
+# M14d3a: retain firmware-selected PMIC threshold/clock, original zone
+# names and hardware shutdown. PM8998 die ADC raw scaling is explicit.
+python3 - "$donor" "$samsung" "$dest" <<'PY'
+from pathlib import Path
+import sys
+root,old,dest=map(Path,sys.argv[1:])
+legacy=(old/"drivers/thermal/qpnp-temp-alarm.c").read_text()
+scale=(old/"drivers/hwmon/qpnp-adc-common.c").read_text()
+native=(root/"drivers/thermal/qcom-spmi-temp-alarm.c").read_text()
+for needle in ("chip->thresh = reg & SHUTDOWN_CTRL1_THRESHOLD_MASK;","chip->clock_rate = (reg & SHUTDOWN_CTRL1_CLK_RATE_MASK)","ALARM_CTRL_FORCE_ENABLE"):
+    assert needle in legacy,needle
+for needle in ("QPNP_VADC_HC_VREF_CODE","chan_properties->offset_gain_numerator * 2","adc_chan_result->measurement -= KELVINMIL_DEGMIL"):
+    assert needle in scale,needle
+assert "{ 90000, 110000, 140000}" in native
+thermal=root/"drivers/thermal"
+(thermal/"gts4l-pmic-alarm-policy.h").write_text(r'''/* SPDX-License-Identifier: GPL-2.0 */
+#ifndef GTS4L_PMIC_ALARM_POLICY_H
+#define GTS4L_PMIC_ALARM_POLICY_H
+/* Original Samsung HC die scaling, unity prescale, mC.
+ * 32767 * 1875000 exceeds 32 bits; use a 64-bit product. */
+static inline int gts4l_die_mc(unsigned int raw)
+{
+	return (int)((unsigned long long)raw * 1875000 / 16384 / 2) - 273160;
+}
+/* Native 4.14 revision-specific hardware stage table. */
+static inline int gts4l_alarm_trip(unsigned int gen2_v1,
+	unsigned int threshold, unsigned int stage)
+{
+	static const int newer[] = {90000, 110000, 140000};
+
+	if (threshold > 3 || stage < 1 || stage > 3)
+		return -1;
+	return (gen2_v1 ? newer[stage - 1] : 105000 + (stage - 1) * 20000)
+		+ threshold * 5000;
+}
+static inline unsigned int gts4l_alarm_stage(unsigned int gen2,
+	unsigned int status)
+{
+	static const unsigned int map[8] = {0,1,1,2,2,3,3,3};
+
+	return gen2 ? map[(status >> 4) & 7] : status & 3;
+}
+#endif
+''')
+# Adapt native register interface, retaining original copyright header.
+header=native[:native.index("#include <linux/bitops.h>")]
+(thermal/"gts4l-pmic-alarm.c").write_text(header+r'''/*
+ * Galaxy Tab S4 board adaptation: preserve firmware-selected threshold
+ * and clock, keep hardware shutdown enabled, report real die ADC data
+ * or explicitly stage-derived estimates. No software shutdown override.
+ */
+#include <linux/bitops.h>
+#include <linux/err.h>
+#include <linux/iio/consumer.h>
+#include <linux/iio/iio.h>
+#include <linux/interrupt.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/regmap.h>
+#include <linux/thermal.h>
+#include "gts4l-pmic-alarm-policy.h"
+
+#define TM_TYPE 0x04
+#define TM_SUBTYPE 0x05
+#define TM_DIG_MAJOR 0x01
+#define TM_STATUS 0x08
+#define TM_SHUTDOWN 0x40
+#define TM_ALARM 0x46
+#define TM_OVERRIDE (BIT(7) | BIT(6))
+
+struct gts4l_alarm {
+	struct device *dev;
+	struct regmap *map;
+	struct iio_channel *adc;
+	struct thermal_zone_device *zone;
+	struct mutex lock;
+	unsigned int base, threshold;
+	bool gen2, gen2_v1, has_adc;
+	int irq;
+};
+
+static int gts4l_alarm_get_temp(struct thermal_zone_device *tz, int *temp)
+{
+	struct gts4l_alarm *a = tz->devdata;
+	unsigned int status, stage;
+	int rc, raw, estimate;
+
+	mutex_lock(&a->lock);
+	rc = regmap_read(a->map, a->base + TM_STATUS, &status);
+	if (rc)
+		goto out;
+	stage = gts4l_alarm_stage(a->gen2, status);
+	estimate = stage ? gts4l_alarm_trip(a->gen2_v1, a->threshold, stage) : 37000;
+	if (!a->has_adc) {
+		/* Legacy PM8005 stage-zero estimate, not a measured die temp. */
+		*temp = estimate;
+		rc = 0;
+		goto out;
+	}
+	rc = iio_read_channel_raw(a->adc, &raw);
+	if (rc != IIO_VAL_INT || raw <= 0 || raw > 0x7fff) {
+		rc = rc < 0 ? rc : -ERANGE;
+		/* A real hardware alarm is valid evidence even if ADC fails.
+		 * Never substitute a nominal safe temperature on ADC failure. */
+		if (stage) {
+			*temp = estimate;
+			rc = 0;
+		}
+		goto out;
+	}
+	*temp = gts4l_die_mc(raw);
+	if (stage)
+		*temp = max(*temp, estimate);
+	rc = 0;
+out:
+	mutex_unlock(&a->lock);
+	return rc;
+}
+
+/* Preserve original trip indices: stage3 critical, then stages2/1 hot.
+ * Derive numeric temperatures from the hardware revision and threshold
+ * actually read at probe, not from a guessed static DT value. */
+static int gts4l_alarm_trip_temp(struct thermal_zone_device *tz, int trip, int *temp)
+{
+	struct gts4l_alarm *a = tz->devdata;
+
+	if (trip < 0 || trip > 2)
+		return -EINVAL;
+	*temp = gts4l_alarm_trip(a->gen2_v1, a->threshold, 3 - trip);
+	return 0;
+}
+static int gts4l_alarm_trip_type(struct thermal_zone_device *tz, int trip,
+				enum thermal_trip_type *type)
+{
+	if (trip < 0 || trip > 2)
+		return -EINVAL;
+	*type = trip == 0 ? THERMAL_TRIP_CRITICAL : THERMAL_TRIP_HOT;
+	return 0;
+}
+static int gts4l_alarm_crit(struct thermal_zone_device *tz, int *temp)
+{
+	return gts4l_alarm_trip_temp(tz, 0, temp);
+}
+static struct thermal_zone_device_ops gts4l_alarm_ops = {
+	.get_temp = gts4l_alarm_get_temp,
+	.get_trip_temp = gts4l_alarm_trip_temp,
+	.get_trip_type = gts4l_alarm_trip_type,
+	.get_crit_temp = gts4l_alarm_crit,
+};
+
+static irqreturn_t gts4l_alarm_irq(int irq, void *data)
+{
+	struct gts4l_alarm *a = data;
+
+	thermal_zone_device_update(a->zone, THERMAL_EVENT_UNSPECIFIED);
+	return IRQ_HANDLED;
+}
+
+static int gts4l_alarm_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct device_node *np = dev->of_node;
+	struct gts4l_alarm *a;
+	const char *name;
+	unsigned int type, subtype, rev, ctrl, check;
+	unsigned long flags;
+	int rc;
+
+	a = devm_kzalloc(dev, sizeof(*a), GFP_KERNEL);
+	if (!a)
+		return -ENOMEM;
+	a->dev = dev;
+	mutex_init(&a->lock);
+	a->map = dev_get_regmap(dev->parent, NULL);
+	if (!a->map)
+		return -EPROBE_DEFER;
+	if (of_property_read_u32(np, "reg", &a->base) || a->base != 0x2400 ||
+	    of_property_read_string(np, "label", &name))
+		return -EINVAL;
+	a->has_adc = !strcmp(name, "pm8998_tz");
+	if (!a->has_adc && strcmp(name, "pm8005_tz"))
+		return -EINVAL;
+	if (a->has_adc) {
+		a->adc = devm_iio_channel_get(dev, "thermal");
+		if (IS_ERR(a->adc))
+			return PTR_ERR(a->adc);
+	}
+	a->irq = platform_get_irq(pdev, 0);
+	if (a->irq < 0)
+		return a->irq;
+	rc = regmap_read(a->map, a->base + TM_TYPE, &type);
+	if (rc)
+		return rc;
+	rc = regmap_read(a->map, a->base + TM_SUBTYPE, &subtype);
+	if (rc)
+		return rc;
+	rc = regmap_read(a->map, a->base + TM_DIG_MAJOR, &rev);
+	if (rc)
+		return rc;
+	if (type != 9 || (subtype != 8 && subtype != 9))
+		return -ENODEV;
+	a->gen2 = subtype == 9;
+	a->gen2_v1 = a->gen2 && rev >= 1;
+	rc = regmap_read(a->map, a->base + TM_SHUTDOWN, &ctrl);
+	if (rc)
+		return rc;
+	a->threshold = ctrl & 3;
+	/* Preserve all other bits including clock rate and threshold. */
+	rc = regmap_update_bits(a->map, a->base + TM_SHUTDOWN, TM_OVERRIDE, 0);
+	if (rc)
+		return rc;
+	rc = regmap_read(a->map, a->base + TM_SHUTDOWN, &check);
+	if (rc)
+		return rc;
+	if ((check & TM_OVERRIDE) || (check & 0xf) != (ctrl & 0xf))
+		return -EIO;
+	rc = regmap_write(a->map, a->base + TM_ALARM, BIT(7));
+	if (rc)
+		return rc;
+	rc = regmap_read(a->map, a->base + TM_ALARM, &check);
+	if (rc)
+		return rc;
+	if (!(check & BIT(7)))
+		return -EIO;
+	/* Register zone before requesting IRQ; GEN2 has no interrupt on
+	 * transitions between nonzero stages, so also poll periodically. */
+	a->zone = thermal_zone_device_register(name, 3, 0, a,
+				&gts4l_alarm_ops, NULL, 0, 1000);
+	if (IS_ERR(a->zone))
+		return PTR_ERR(a->zone);
+	flags = IRQF_TRIGGER_RISING | IRQF_ONESHOT;
+	if (a->gen2)
+		flags |= IRQF_TRIGGER_FALLING;
+	rc = devm_request_threaded_irq(dev, a->irq, NULL, gts4l_alarm_irq,
+				       flags, name, a);
+	if (rc) {
+		thermal_zone_device_unregister(a->zone);
+		return rc;
+	}
+	platform_set_drvdata(pdev, a);
+	dev_info(dev, "PMIC alarm %s threshold=%u subtype=%u rev=%u adc=%u\n",
+		 name, a->threshold, subtype, rev, a->has_adc);
+	return 0;
+}
+static int gts4l_alarm_remove(struct platform_device *pdev)
+{
+	struct gts4l_alarm *a = platform_get_drvdata(pdev);
+
+	devm_free_irq(&pdev->dev, a->irq, a);
+	thermal_zone_device_unregister(a->zone);
+	return 0;
+}
+static const struct of_device_id gts4l_alarm_match[] = {
+	{ .compatible = "samsung,gts4l-pmic-alarm" },
+	{ }
+};
+static struct platform_driver gts4l_alarm_driver = {
+	.probe = gts4l_alarm_probe,
+	.remove = gts4l_alarm_remove,
+	.driver = {
+		.name = "gts4l-pmic-alarm",
+		.of_match_table = gts4l_alarm_match,
+		.suppress_bind_attrs = true,
+	},
+};
+module_platform_driver(gts4l_alarm_driver);
+MODULE_LICENSE("GPL v2");
+''')
+p=thermal/"Makefile"
+assert "gts4l-pmic-alarm.o" not in p.read_text()
+p.write_text(p.read_text()+"\nobj-$(CONFIG_SEC_GTS4LWIFI_PROJECT) += gts4l-pmic-alarm.o\n")
+(dest/"m14d3a-pmic-policy-test.c").write_text(r'''#include <assert.h>
+#include <stdio.h>
+#include "gts4l-pmic-alarm-policy.h"
+int main(void)
+{
+	assert(gts4l_die_mc(0)==-273160);
+	assert(gts4l_die_mc(16384)==664340);
+	assert(gts4l_die_mc(32767)==1601782);
+	assert(gts4l_die_mc(5211)==25020);
+	assert(gts4l_alarm_trip(0,0,1)==105000);
+	assert(gts4l_alarm_trip(0,3,3)==160000);
+	assert(gts4l_alarm_trip(1,0,1)==90000);
+	assert(gts4l_alarm_trip(1,3,3)==155000);
+	assert(gts4l_alarm_trip(1,4,1)==-1);
+	assert(gts4l_alarm_stage(0,0xff)==3);
+	assert(gts4l_alarm_stage(1,0x20)==1);
+	assert(gts4l_alarm_stage(1,0x40)==2);
+	assert(gts4l_alarm_stage(1,0x70)==3);
+	puts("M14d3a PMIC policy: 13/13 host cases passed");
+	return 0;
+}
+''')
+# Exact independent integer reference for the two nontrivial samples.
+p=dest/"m14d3a-pmic-policy-test.c"
+s=p.read_text()
+s=s.replace("1601782",str(32767*1875000//16384//2-273160)).replace("25020",str(5211*1875000//16384//2-273160))
+p.write_text(s)
+print("M14d3a native PMIC alarm trial generated; original threshold and clock preserved")
+PY
+cc -Wall -Wextra -Werror -I"$donor/drivers/thermal" "$dest/m14d3a-pmic-policy-test.c" -o "$dest/m14d3a-pmic-policy-test"
+"$dest/m14d3a-pmic-policy-test" | tee "$dest/m14d3a-pmic-policy-test.log"
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
 config SEC_GTS4LWIFI_PROJECT
@@ -4068,7 +4372,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14d2c3"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14d3a"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -5211,6 +5515,36 @@ for dtb in sorted(dest.glob("*.dtb")):
         subprocess.run(["dtc","-I","dts","-O","dtb","-o",str(dtb),str(target)],stderr=err,check=True)
     assert parse(dtb)==final14d2c3,(dtb,"M14d2c3 DT roundtrip changed properties")
     print("M14d2c3",dtb.name,"2 original OSM children; 4 independent REL/CRNT enable requests in trial")
+    alarms=[(p,v) for p,v in final14d2c3.items() if b"qcom,qpnp-temp-alarm" in v.get("compatible",b"").split(b"\0")]
+    assert len(alarms)==2
+    assert {v["label"] for p,v in alarms}=={b"pm8998_tz\0",b"pm8005_tz\0"}
+    assert channels[6][1]["label"]==b"die_temp\0"
+    assert cells(channels[6][1]["qcom,pre-div-channel-scaling"])==[0]
+    assert cells(channels[6][1]["qcom,scale-function"])==[3]
+    for p,v in alarms:
+        assert cells(v["reg"])==[0x2400,0x100]
+        assert not any(k in v for k in ("qcom,threshold-set","qcom,clock-rate","qcom,allow-override"))
+        put(p,"compatible","samsung,gts4l-pmic-alarm",typ="s")
+        if v["label"]==b"pm8998_tz\0":
+            assert cells(v["interrupts"])==[0,0x24,0,1]
+            assert cells(v["qcom,channel-num"])==[6]
+            assert cells(v["qcom,temp_alarm-vadc"])==[vh]
+            put(p,"io-channels",vh,6)
+            put(p,"io-channel-names","thermal",typ="s")
+        else:
+            assert cells(v["interrupts"])==[4,0x24,0,1]
+            assert "qcom,channel-num" not in v and "qcom,temp_alarm-vadc" not in v
+    final14d3a=parse(dtb)
+    alarm_paths={p for p,v in alarms}
+    assert set(final14d3a)==set(final14d2c3)
+    assert all(final14d3a[p]==v for p,v in final14d2c3.items() if p not in alarm_paths)
+    for p,v in alarms:
+        assert {k:x for k,x in final14d3a[p].items() if k not in ("compatible","io-channels","io-channel-names")}=={k:x for k,x in v.items() if k!="compatible"}
+    with (dest/(dtb.stem+".m14d3a.dtc.log")).open("w") as err:
+        subprocess.run(["dtc","-I","dtb","-O","dts","-o",str(target),str(dtb)],stderr=err,check=True)
+        subprocess.run(["dtc","-I","dts","-O","dtb","-o",str(dtb),str(target)],stderr=err,check=True)
+    assert parse(dtb)==final14d3a,(dtb,"M14d3a DT roundtrip changed properties")
+    print("M14d3a",dtb.name,"2 PMIC alarms; PM8998 raw die ADC; PM8005 stage estimates; threshold/clock unchanged")
     print("M11",dtb.name,"redirects",len(m11changes),"unmapped activated-provider references",len(m11unmapped),"active",sum(x[3].startswith("ACTIVE") for x in m11unmapped))
 
     report.extend((dtb.name,*x) for x in changes)
@@ -5285,6 +5619,9 @@ EOF
 cat > "$dest/M14D2C3-BOOT-GATE.txt" <<'EOF'
 NOT FLASHABLE. Original REL and CRNT enable payloads independently attempted on each cluster after OSM parent population, successful IRQ setup and SCM command availability. Separate read-only return status, no disable/rollback, interrupt poll held until programming completes. Original algorithm requests preserved but cross-cluster ordering differs (each child programs its own REL then CRNT rather than REL both then CRNT both); firmware responses are transport status, not evidence of hardware enablement. Legacy configurable limits_sensor ABI, software LMH cap requests and cooling-device registration not restored. Runtime IRQ rearm, scheduler arbitration, suspend, OPP availability and all earlier hardware validation blockers remain. Do not boot.
 EOF
+cat > "$dest/M14D3A-BOOT-GATE.txt" <<'EOF'
+NOT FLASHABLE. PM8998 and PM8005 native regmap alarm trial retains original zone names and firmware threshold/clock bits; disables shutdown override, enables alarm and checks readback. PM8998 raw HC channel 6 scaling uses original unity-prescale die formula, rejects invalid raw and uses stage bound on ADC failure only if alarm stage nonzero. PM8005 stage-zero 37C is explicitly legacy estimate, not measured. Trip map uses donor revision-specific GEN2 v1 values rather than original fixed GEN1 mapping; stage-derived estimates are not exact temperatures. Added 1000ms polling to cover GEN2 nonzero stage transitions; trial choice. IRQ registered after zone and removed before unregister. Hardware PMIC revisions, scaling, stage behaviour, shutdown and suspend untested. ADC-TM, ICNSS consumers and all prior boot blockers remain. Do not boot.
+EOF
 # Refresh source manifest to include the actual activated DTS files.
 git add -A
 git diff --cached --stat > "$dest/source-diff-stat.txt"
@@ -5334,6 +5671,9 @@ printf 'M13c.2 section mismatch gate PASSED\n'
 # Validate the independently rebuilt binary and its embedded config.
 "${CROSS_COMPILE}readelf" -h "$out/vmlinux" > "$dest/m7-elf-header.txt"
 "${CROSS_COMPILE}nm" --defined-only "$out/vmlinux" > "$dest/m7-linked-symbols.txt"
+test -s "$out/drivers/thermal/gts4l-pmic-alarm.o"
+for sym in gts4l_alarm_probe gts4l_alarm_irq gts4l_alarm_get_temp; do grep -Eq "[[:space:]]${sym}$" "$dest/m7-linked-symbols.txt"; done
+printf 'M14d3a native PMIC alarm linked\n'
 for sym in reliability_status_show current_status_show; do grep -Eq "[[:space:]]${sym}$" "$dest/m7-linked-symbols.txt"; done
 printf 'M14d2c3 independent LMH algorithm status interfaces linked\n'
 grep -Fxq 'CONFIG_SCHED_WALT=y' "$out/.config"
@@ -5419,5 +5759,5 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M14d2c3.
+# No AK3 installer or boot image is produced at M14d3a.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
