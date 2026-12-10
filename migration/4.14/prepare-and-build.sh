@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M14d3b2b3a\nstatus=ADC-TM concurrent thermal windows and independent comparator IRQ trial, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M14d3b2b3b1\nstatus=ADC-TM live comparator control and legacy ABI audit, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -5446,6 +5446,187 @@ print("M14d3b2b3a native atomic multi-slot request and per-comparator interrupt 
 PY
 cc -O2 -Wall -Wextra -Werror -I"$donor/drivers/thermal" "$dest/m14d3b2b3a-multi-test.c" -o "$dest/m14d3b2b3a-multi-test"
 "$dest/m14d3b2b3a-multi-test" | tee "$dest/m14d3b2b3a-multi-test.log"
+# M14d3b2b3b1: explicit independent comparator control for measuring slots.
+# No status reads in the live control path: they might consume other events.
+python3 - "$donor" "$samsung" "$dest" <<'PY'
+from pathlib import Path
+import sys
+root,old,dest=map(Path,sys.argv[1:])
+legacy=(old/"drivers/thermal/thermal_core.c").read_text()
+donor=(root/"drivers/thermal/thermal_sysfs.c").read_text()
+for needle in ("trip_point_type_activate","activate_trip_type","configurable_hi","configurable_low"):
+    assert needle in legacy,needle
+assert "trip_point_type_activate" not in donor
+(dest/"m14d3b2b3b1-abi.txt").write_text(
+    "Samsung legacy: writable trip_point_N_type, enabled/disabled; configurable_hi/low.\n"
+    "Donor: no trip_point_type_activate handler; native set_trip_temp is distinct.\n"
+    "This stage uses a separate explicit diagnostic control, not legacy ABI emulation.\n")
+thermal=root/"drivers/thermal"
+p=thermal/"gts4l-adc-tm-policy.h"
+s=p.read_text()
+assert s.count("#endif\n")==1
+s=s.replace("#endif\n",r'''/* Live comparator control is confined to a slot already measuring.
+ * Enabling a comparator requires a fresh sample strictly on its safe side.
+ * This does not establish that the peripheral's latched status is clear. */
+static inline int gts4l_tm_control(unsigned int en, unsigned int bit,
+	unsigned int enable, int raw, unsigned int threshold,
+	unsigned char *next)
+{
+	if (bit != GTS4L_TM_LOW && bit != GTS4L_TM_HIGH)
+		return -1;
+	if (!(en & GTS4L_TM_MEAS) || !(en & 3))
+		return -1;
+	if (enable) {
+		if (!(en & bit) &&
+		    (raw < 0 || raw > 0x7fff || threshold > 0x7fff ||
+		     (bit == GTS4L_TM_LOW && (unsigned int)raw <= threshold) ||
+		     (bit == GTS4L_TM_HIGH && (unsigned int)raw >= threshold)))
+			return -1;
+		*next = en | bit;
+	} else {
+		*next = gts4l_tm_after_hit(en,bit);
+	}
+	return 0;
+}
+#endif
+''')
+p.write_text(s)
+p=thermal/"gts4l-adc-tm-measure.c"
+s=p.read_text()
+def edit(a,b):
+    global s
+    assert s.count(a)==1,(a,s.count(a))
+    s=s.replace(a,b)
+edit("static DEVICE_ATTR_WO(threshold_window);",r'''static DEVICE_ATTR_WO(threshold_window);
+/* Caller holds bank lock. Only the selected slot EN byte may change.
+ * Do not restart a stopped slot or the global bank in this trial. */
+static int gts4l_tm_control_live(struct gts4l_tm *tm, unsigned int slot,
+				unsigned int bit, bool enable)
+{
+	unsigned char en, next, lsb, msb;
+	unsigned int offset, threshold=0;
+	int raw=0, rc;
+
+	if (!threshold_trial)
+		return -EOPNOTSUPP;
+	if (tm->stopping || tm->fault || !tm->saved)
+		return -EBUSY;
+	if (slot<1 || slot>3 ||
+	    (bit != GTS4L_TM_LOW && bit != GTS4L_TM_HIGH))
+		return -EINVAL;
+	if (!(tm->active & BIT(slot)))
+		return -EAGAIN;
+	rc = gts4l_tm_read(tm, TM_SLOT(slot)+7, &en);
+	if (rc)
+		return rc;
+	if (enable && !(en & bit)) {
+		offset = bit == GTS4L_TM_LOW ? 1 : 3;
+		rc = gts4l_tm_read(tm, TM_SLOT(slot)+offset, &lsb);
+		if (!rc)
+			rc = gts4l_tm_read(tm, TM_SLOT(slot)+offset+1, &msb);
+		if (rc)
+			return rc;
+		threshold = lsb | (msb<<8);
+		rc = iio_read_channel_raw(tm->sensor[slot-1].adc,&raw);
+		if (rc != IIO_VAL_INT)
+			return rc < 0 ? rc : -EIO;
+	}
+	if (gts4l_tm_control(en,bit,enable,raw,threshold,&next))
+		return -EAGAIN;
+	if (next == en)
+		return 0;
+	rc = gts4l_tm_write(tm, TM_SLOT(slot)+7, next);
+	if (rc) {
+		gts4l_tm_restore(tm);
+		gts4l_tm_fault(tm);
+		return rc;
+	}
+	if (!(next & GTS4L_TM_MEAS))
+		tm->active &= ~BIT(slot);
+	if (!tm->active) {
+		rc = gts4l_tm_restore(tm);
+		if (rc)
+			gts4l_tm_fault(tm);
+	}
+	return rc;
+}
+static ssize_t threshold_control_store(struct device *dev,
+	struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct gts4l_tm *tm = dev_get_drvdata(dev);
+	unsigned int slot, bit;
+	char direction[8], action[8], extra;
+	bool enable;
+	int rc;
+
+	if (sscanf(buf,"%1u %7s %7s %c",&slot,direction,action,&extra)!=3)
+		return -EINVAL;
+	if (!strcmp(direction,"warm"))
+		bit = GTS4L_TM_LOW;
+	else if (!strcmp(direction,"cool"))
+		bit = GTS4L_TM_HIGH;
+	else
+		return -EINVAL;
+	if (!strcmp(action,"enable"))
+		enable = true;
+	else if (!strcmp(action,"disable"))
+		enable = false;
+	else
+		return -EINVAL;
+	mutex_lock(&tm->lock);
+	rc = gts4l_tm_control_live(tm,slot,bit,enable);
+	mutex_unlock(&tm->lock);
+	return rc ? rc : count;
+}
+static DEVICE_ATTR_WO(threshold_control);''')
+edit("\tdev_info(dev, \"ADC-TM measurement; explicit multi-slot trial=%u\\n\",",r'''	rc = device_create_file(dev, &dev_attr_threshold_control);
+	if (rc)
+		goto remove_window;
+	dev_info(dev, "ADC-TM measurement; explicit multi-slot trial=%u\n",''')
+edit("remove_event:\n\tdevice_remove_file(dev, &dev_attr_threshold_event);","remove_window:\n\tdevice_remove_file(dev, &dev_attr_threshold_window);\nremove_event:\n\tdevice_remove_file(dev, &dev_attr_threshold_event);")
+edit("\tdevice_remove_file(&pdev->dev, &dev_attr_threshold_window);","\tdevice_remove_file(&pdev->dev, &dev_attr_threshold_control);\n\tdevice_remove_file(&pdev->dev, &dev_attr_threshold_window);")
+p.write_text(s)
+(dest/"m14d3b2b3b1-control-test.c").write_text(r'''#include <assert.h>
+#include <stdio.h>
+#include "gts4l-adc-tm-policy.h"
+int main(void)
+{
+	unsigned int en,bit,enable,i,expected;
+	int raw[]={-1,0,999,1000,1001,32767,32768};
+	unsigned char next;
+	int valid,rc;
+	for (en=0;en<256;en++)
+		for (bit=0;bit<4;bit++)
+			for (enable=0;enable<2;enable++)
+				for (i=0;i<sizeof(raw)/sizeof(raw[0]);i++) {
+					valid=(bit==1 || bit==2) &&
+					      (en&128) && (en&3);
+					if (enable && !(en&bit))
+						valid=valid && raw[i]>=0 && raw[i]<=32767 &&
+						      (bit==1 ? raw[i]>1000 : raw[i]<1000);
+					next=0xa5;
+					rc=gts4l_tm_control(en,bit,enable,raw[i],1000,&next);
+					assert(!rc==!!valid);
+					if (!valid) {
+						assert(next==0xa5);
+						continue;
+					}
+					expected=enable ? en|bit : en&~bit;
+					if (!(expected&3))
+						expected &= ~128U;
+					assert(next==expected);
+					assert((next&0x7c)==(en&0x7c));
+				}
+	assert(gts4l_tm_control(0x82,1,1,32767,32768,&next));
+	assert(gts4l_tm_control(0x81,2,1,0,32768,&next));
+	puts("M14d3b2b3b1 independent comparator policy: 14336 matrix cases plus 2 bounds passed");
+	return 0;
+}
+''')
+print("M14d3b2b3b1 explicit live comparator control and legacy ABI inventory generated")
+PY
+cc -O2 -Wall -Wextra -Werror -I"$donor/drivers/thermal" "$dest/m14d3b2b3b1-control-test.c" -o "$dest/m14d3b2b3b1-control-test"
+"$dest/m14d3b2b3b1-control-test" | tee "$dest/m14d3b2b3b1-control-test.log"
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
 config SEC_GTS4LWIFI_PROJECT
@@ -5582,7 +5763,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14d3b2b3a"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14d3b2b3b1"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -6885,6 +7066,9 @@ EOF
 cat > "$dest/M14D3B2B3A-BOOT-GATE.txt" <<'EOF'
 NOT FLASHABLE. Experimental opt-in atomic batch of one to three thermal slots, no thresholds invented or activated at probe. All selected slots snapshotted before writes; configure all blocks before enabling measurements. Each reported enabled comparator is masked separately; the opposite comparator and other slots remain armed until triggered. Restore entire original transaction after all selected comparators are exhausted or on explicit disarm/fault. Per-slot last-event and event counters plus original Samsung thermal-zone type sysfs notification. Existing single-window syntax retained; new batch syntax is whitespace-separated slot/cool_mC/warm_mC triples. Active windows cannot be edited or independently rearmed yet; all slots must initially be idle. Suspend is refused while the transaction owns hardware, not wake-capable monitoring. Original configurable trip ABI, runtime shared bank arbitration including ICNSS, external voltage votes, IRQ deassertion/ack, failure injection and hardware validation remain blockers. No boot image or installer.
 EOF
+cat > "$dest/M14D3B2B3B1-BOOT-GATE.txt" <<'EOF'
+NOT FLASHABLE. Explicit threshold_control accepts slot/warm-or-cool/enable-or-disable for already measuring slots in an opt-in active transaction. Only selected EN byte is written; no bank restart or live interrupt-status read. Reenable requires a fresh raw IIO sample strictly on the safe side of the configured comparator. This sample does not guarantee status deassertion or absence of subsequent crossings; latched IRQ semantics remain unverified. Opposite comparator and other slots preserved. A fully stopped slot cannot be restarted independently yet. Final comparator disable restores original transaction; write failures attempt rollback and latch fault. No changes to shared thermal core or legacy writable trip ABI, no new limits or unit conversions. Legacy ABI inventory emitted. Previous suspend restriction, firmware arbitration, regulator, ICNSS, hardware validation and boot blockers remain.
+EOF
 # Refresh source manifest to include the actual activated DTS files.
 git add -A
 git diff --cached --stat > "$dest/source-diff-stat.txt"
@@ -6940,6 +7124,8 @@ for sym in gts4l_tm_irq threshold_window_store threshold_event_show; do grep -Eq
 printf 'M14d3b2b2 native ADC-TM transaction interface and IRQ handler linked\n'
 grep -Eq '[[:space:]]gts4l_tm_suspend$' "$dest/m7-linked-symbols.txt"
 printf 'M14d3b2b3a multi-slot ADC-TM trial linked\n'
+grep -Eq '[[:space:]]threshold_control_store$' "$dest/m7-linked-symbols.txt"
+printf 'M14d3b2b3b1 live comparator control linked\n'
 test -s "$out/drivers/thermal/gts4l-adc-tm-measure.o"
 for sym in gts4l_tm_probe gts4l_tm_temp; do grep -Eq "[[:space:]]${sym}$" "$dest/m7-linked-symbols.txt"; done
 printf 'M14d3b1 native ADC-TM measurement driver linked\n'
@@ -7031,5 +7217,5 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M14d3b2b3a.
+# No AK3 installer or boot image is produced at M14d3b2b3b1.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
