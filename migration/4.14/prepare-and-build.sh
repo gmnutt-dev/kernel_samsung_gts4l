@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M14d3b2b2\nstatus=ADC-TM opt-in single-shot hardware activation and threaded IRQ trial, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M14d3b2b3a\nstatus=ADC-TM concurrent thermal windows and independent comparator IRQ trial, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -5103,6 +5103,349 @@ static DEVICE_ATTR_RO(bank_configuration);''')
 p.write_text(s)
 print("M14d3b2b2 native opt-in single-shot ADC-TM transaction and threaded IRQ generated")
 PY
+# M14d3b2b3a: concurrent thermal windows, independent one-shot comparators.
+# Preserve the previous single-window command; batch requests are atomic.
+python3 - "$donor" "$samsung" "$dest" <<'PY'
+from pathlib import Path
+import sys,re
+root,old,dest=map(Path,sys.argv[1:])
+thermal=root/"drivers/thermal"
+p=thermal/"gts4l-adc-tm-policy.h"
+s=p.read_text()
+assert s.count("#endif\n")==1
+s=s.replace("#endif\n",r'''/* Clear only a comparator actually enabled and reported for this slot.
+ * Stop its measurement when both comparators are disabled. */
+static inline unsigned char gts4l_tm_after_hit(unsigned char en,
+	unsigned int hit)
+{
+	unsigned char next = en & ~(hit & (GTS4L_TM_LOW|GTS4L_TM_HIGH));
+
+	if (!(next & (GTS4L_TM_LOW|GTS4L_TM_HIGH)))
+		next &= ~GTS4L_TM_MEAS;
+	return next;
+}
+static inline unsigned int gts4l_tm_hits(unsigned int slots,
+	unsigned int lo, unsigned int hi, const unsigned char en[8])
+{
+	unsigned int i, hits=0;
+
+	for (i=1;i<=3;i++)
+		if (slots & (1U<<i))
+			hits |= gts4l_tm_pending(i,lo,hi,en[i]) << (2*i);
+	return hits;
+}
+#endif
+''')
+p.write_text(s)
+p=thermal/"gts4l-adc-tm-measure.c"
+s=p.read_text()
+def edit(a,b):
+    global s
+    assert s.count(a)==1,(a,s.count(a))
+    s=s.replace(a,b)
+def replace_func(a,b,code):
+    global s
+    assert s.count(a)==1 and s.count(b)==1,(a,b)
+    start=s.index(a)
+    end=s.index(b,start)
+    s=s[:start]+code+s[end:]
+edit("unsigned int slot, last_slot, last_hit, events;\n\tunsigned char original[8], dig, avg, timer;",
+r'''unsigned int slots, active, last_slot, last_hit, events;
+	unsigned int hits[4], slot_events[4];
+	unsigned char original[4][8], dig, avg, timer;''')
+edit("/* Experimental opt-in; do not claim IRQs or modify the bank on probe.\n * The bank must initially be entirely idle, including thermal slots.\n * One slot per transaction, one notification per threshold window.\n * No assumption that reading status clears it: never write status. */",
+r'''/* Experimental opt-in; do not claim IRQs or modify the bank on probe.
+ * Initially idle bank; one atomic batch of up to three thermal windows.
+ * Each comparator is masked after its crossing, independently.
+ * No assumption that reading status clears it: never write status. */''')
+edit("int rc, i;\n\n\tif (!tm->saved)", "int rc, i, slot;\n\n\tif (!tm->saved)")
+edit("for (i=0;i<8;i++) {\n\t\trc = gts4l_tm_write(tm, TM_SLOT(tm->slot)+i, tm->original[i]);\n\t\tif (rc)\n\t\t\tgoto fail;\n\t}",
+r'''for (slot=1;slot<=3;slot++) {
+		if (!(tm->slots & BIT(slot)))
+			continue;
+		for (i=0;i<8;i++) {
+			rc = gts4l_tm_write(tm, TM_SLOT(slot)+i,
+					       tm->original[slot][i]);
+			if (rc)
+				goto fail;
+		}
+	}''')
+edit("tm->slot = 0;", "tm->slots = 0;\n\ttm->active = 0;")
+replace_func("static irqreturn_t gts4l_tm_irq(", "static int gts4l_tm_arm(",r'''static irqreturn_t gts4l_tm_irq(int irq, void *data)
+{
+	struct gts4l_tm *tm = data;
+	unsigned char lo, hi, en[8] = {0}, next;
+	unsigned int slot, hits, hit, notify = 0;
+	int rc;
+
+	mutex_lock(&tm->lock);
+	if (!tm->saved || tm->stopping || tm->fault)
+		goto out;
+	rc = gts4l_tm_read(tm, TM_LOW_STATUS, &lo);
+	if (!rc)
+		rc = gts4l_tm_read(tm, TM_HIGH_STATUS, &hi);
+	if (rc)
+		goto fault;
+	for (slot=1;slot<=3;slot++) {
+		if (!(tm->active & BIT(slot)))
+			continue;
+		rc = gts4l_tm_read(tm, TM_SLOT(slot)+7, &en[slot]);
+		if (rc)
+			goto fault;
+	}
+	hits = gts4l_tm_hits(tm->active,lo,hi,en);
+	for (slot=1;slot<=3;slot++) {
+		hit = (hits >> (2*slot)) & 3;
+		if (!hit)
+			continue;
+		tm->last_slot = slot;
+		tm->last_hit = hit;
+		tm->hits[slot] = hit;
+		tm->events++;
+		tm->slot_events[slot]++;
+		notify |= BIT(slot);
+		/* Mask only the triggered comparator(s); the other slots
+		 * and the opposite comparator remain armed. */
+		next = gts4l_tm_after_hit(en[slot],hit);
+		rc = gts4l_tm_write(tm,TM_SLOT(slot)+7,next);
+		if (rc)
+			goto fault;
+		if (!(next & GTS4L_TM_MEAS))
+			tm->active &= ~BIT(slot);
+	}
+	if (!tm->active && gts4l_tm_restore(tm))
+		gts4l_tm_fault(tm);
+	goto out;
+fault:
+	gts4l_tm_restore(tm);
+	gts4l_tm_fault(tm);
+out:
+	mutex_unlock(&tm->lock);
+	if (notify)
+		sysfs_notify(&tm->dev->kobj,NULL,"threshold_event");
+	for (slot=1;slot<=3;slot++) {
+		if (!(notify & BIT(slot)))
+			continue;
+		/* Original Samsung ADC-TM thermal-client wakeup surface. */
+		sysfs_notify(&tm->sensor[slot-1].zone->device.kobj,NULL,"type");
+		thermal_zone_device_update(tm->sensor[slot-1].zone,
+					   THERMAL_TRIP_VIOLATED);
+	}
+	return IRQ_HANDLED;
+}
+''')
+replace_func("static int gts4l_tm_arm(", "static ssize_t threshold_window_store(",r'''static int gts4l_tm_arm(struct gts4l_tm *tm, unsigned int slots,
+		       const int cool[4], const int warm[4])
+{
+	unsigned char en[8], next[4][8], bank, req, subtype, lo, hi;
+	unsigned int i, slot;
+	int rc;
+
+	if (!threshold_trial)
+		return -EOPNOTSUPP;
+	if (tm->saved || tm->stopping || tm->fault)
+		return -EBUSY;
+	if (!slots || (slots & ~GTS4L_TM_THERMAL_SLOTS))
+		return -EINVAL;
+	if (of_find_property(tm->dev->of_node,"hkadc_ldo-supply",NULL) ||
+	    of_find_property(tm->dev->of_node,"hkadc_ok-supply",NULL))
+		return -EOPNOTSUPP;
+	rc = gts4l_tm_read(tm, 0x05, &subtype);
+	if (rc)
+		return rc;
+	if (subtype == 0x22)
+		return -EOPNOTSUPP;
+	rc = gts4l_tm_read(tm, TM_BANK, &bank);
+	if (!rc)
+		rc = gts4l_tm_read(tm, TM_REQ_EN, &req);
+	if (rc)
+		return rc;
+	if (bank || req)
+		return -EBUSY;
+	for (i=0;i<8;i++) {
+		rc = gts4l_tm_read(tm, TM_SLOT(i)+7, &en[i]);
+		if (rc)
+			return rc;
+	}
+	if (!gts4l_tm_bank_available(en) || gts4l_tm_measuring(en))
+		return -EBUSY;
+	rc = gts4l_tm_idle(tm);
+	if (rc)
+		return rc;
+	/* Validate and snapshot every selected slot before any writes. */
+	for (slot=1;slot<=3;slot++) {
+		if (!(slots & BIT(slot)))
+			continue;
+		for (i=0;i<8;i++) {
+			rc = gts4l_tm_read(tm,TM_SLOT(slot)+i,
+					      &tm->original[slot][i]);
+			if (rc)
+				return rc;
+		}
+		if (gts4l_tm_prepare(slot,cool[slot],warm[slot],
+				     tm->original[slot],next[slot]))
+			return -EINVAL;
+	}
+	rc = gts4l_tm_read(tm, TM_DIG, &tm->dig);
+	if (!rc)
+		rc = gts4l_tm_read(tm, TM_AVG, &tm->avg);
+	if (!rc)
+		rc = gts4l_tm_read(tm, TM_TIMER, &tm->timer);
+	if (rc)
+		return rc;
+	if (tm->avg)
+		return -EBUSY;
+	if (!tm->irq_owned) {
+		rc = devm_request_threaded_irq(tm->dev,tm->irq,NULL,
+			gts4l_tm_irq,IRQF_TRIGGER_RISING|IRQF_ONESHOT,
+			"gts4l-adc-tm",tm);
+		if (rc)
+			return rc;
+		tm->irq_owned = true;
+	}
+	rc = gts4l_tm_read(tm, TM_LOW_STATUS, &lo);
+	if (!rc)
+		rc = gts4l_tm_read(tm, TM_HIGH_STATUS, &hi);
+	if (rc)
+		return rc;
+	if (lo || hi)
+		return -EBUSY;
+	tm->slots = slots;
+	tm->active = slots;
+	tm->saved = true;
+	rc = gts4l_tm_write(tm, TM_DIG, 0);
+	if (!rc)
+		rc = gts4l_tm_write(tm, TM_TIMER,gts4l_tm_timer2(tm->timer));
+	/* Program all threshold blocks before enabling any measurement. */
+	for (slot=1;!rc && slot<=3;slot++) {
+		if (!(slots & BIT(slot)))
+			continue;
+		for (i=0;!rc && i<7;i++)
+			rc = gts4l_tm_write(tm,TM_SLOT(slot)+i,next[slot][i]);
+	}
+	for (slot=1;!rc && slot<=3;slot++)
+		if (slots & BIT(slot))
+			rc = gts4l_tm_write(tm,TM_SLOT(slot)+7,next[slot][7]);
+	if (!rc)
+		rc = gts4l_tm_write(tm, TM_BANK, TM_ENABLE);
+	if (!rc)
+		rc = gts4l_tm_write(tm, TM_REQ_EN, TM_ENABLE);
+	if (!rc)
+		rc = regmap_write(tm->map,tm->base+TM_REQ,TM_ENABLE);
+	if (rc && gts4l_tm_restore(tm))
+		gts4l_tm_fault(tm);
+	return rc;
+}
+''')
+replace_func("static ssize_t threshold_window_store(", "static DEVICE_ATTR_WO(threshold_window);",r'''static ssize_t threshold_window_store(struct device *dev,
+	struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct gts4l_tm *tm = dev_get_drvdata(dev);
+	unsigned int slot, slots=0;
+	int cool[4]={0},warm[4]={0},c,w,rc=-EINVAL,n;
+	const char *p=buf;
+	unsigned int i;
+
+	mutex_lock(&tm->lock);
+	if (tm->stopping) {
+		rc = -EBUSY;
+	} else if (sysfs_streq(buf,"disarm")) {
+		rc = gts4l_tm_restore(tm);
+		if (rc)
+			gts4l_tm_fault(tm);
+	} else {
+		/* One to three whitespace-separated triples. %n includes
+		 * trailing whitespace and rejects any unparsed suffix. */
+		for (i=0;i<3;i++) {
+			n=0;
+			if (sscanf(p,"%u %d %d %n",&slot,&c,&w,&n)!=3 ||
+			    n<=0 || slot<1 || slot>3 || (slots & BIT(slot)))
+				goto out;
+			slots |= BIT(slot);
+			cool[slot]=c;
+			warm[slot]=w;
+			p+=n;
+			if (!*p) {
+				rc=gts4l_tm_arm(tm,slots,cool,warm);
+				goto out;
+			}
+		}
+	}
+out:
+	mutex_unlock(&tm->lock);
+	return rc ? rc : count;
+}
+''')
+# Linux kernel vsscanf %n handling after whitespace at end needs explicit check.
+# Use %n immediately after third integer and manually skip whitespace.
+edit("#include <linux/delay.h>","#include <linux/delay.h>\n#include <linux/ctype.h>\n#include <linux/pm.h>")
+edit("/* One to three whitespace-separated triples. %n includes\n\t\t * trailing whitespace and rejects any unparsed suffix. */","/* One to three whitespace-separated triples; reject suffixes. */")
+edit('sscanf(p,"%u %d %d %n",&slot,&c,&w,&n)', 'sscanf(p,"%u %d %d%n",&slot,&c,&w,&n)')
+edit("p+=n;\n\t\t\tif (!*p)", "p+=n;\n\t\t\twhile (isspace(*p))\n\t\t\t\tp++;\n\t\t\tif (!*p)")
+edit('"enabled=%u armed=%u slot=%u last_slot=%u hit=%u events=%u fault=%u\\n",\n\t\tthreshold_trial,tm->saved,tm->slot,tm->last_slot,\n\t\ttm->last_hit,tm->events,tm->fault);',
+r'''"enabled=%u armed=%u slots=%02x active=%02x last_slot=%u hit=%u events=%u fault=%u\n"
+		"slot1_hit=%u slot1_events=%u slot2_hit=%u slot2_events=%u slot3_hit=%u slot3_events=%u\n",
+		threshold_trial,tm->saved,tm->slots,tm->active,tm->last_slot,
+		tm->last_hit,tm->events,tm->fault,tm->hits[1],tm->slot_events[1],
+		tm->hits[2],tm->slot_events[2],tm->hits[3],tm->slot_events[3]);''')
+edit("ADC-TM measurement; explicit single-shot trial=%u", "ADC-TM measurement; explicit multi-slot trial=%u")
+# No wake/retention assumptions: reject system suspend while the trial owns
+# a bank. A later milestone must replace this with real suspend/wake policy.
+edit("static const struct of_device_id gts4l_tm_match[]",r'''static int gts4l_tm_suspend(struct device *dev)
+{
+	struct gts4l_tm *tm = dev_get_drvdata(dev);
+	int rc;
+
+	mutex_lock(&tm->lock);
+	rc = tm->saved ? -EBUSY : 0;
+	mutex_unlock(&tm->lock);
+	return rc;
+}
+static const struct dev_pm_ops gts4l_tm_pm = {
+	.suspend = gts4l_tm_suspend,
+};
+static const struct of_device_id gts4l_tm_match[]''')
+edit('.name = "gts4l-adc-tm-measure",','.name = "gts4l-adc-tm-measure",\n\t\t.pm = &gts4l_tm_pm,')
+p.write_text(s)
+(dest/"m14d3b2b3a-multi-test.c").write_text(r'''#include <assert.h>
+#include <stdio.h>
+#include "gts4l-adc-tm-policy.h"
+int main(void)
+{
+	unsigned int mask,lo,hi,slot,hit,expected,byte;
+	unsigned char en[8],next;
+	for (byte=0;byte<256;byte++)
+		for (hit=0;hit<4;hit++) {
+			next=gts4l_tm_after_hit(byte,hit);
+			expected=byte & ~hit;
+			if (!(expected & 3))
+				expected &= ~0x80;
+			assert(next==expected);
+			assert((next & 0x7c)==(byte & 0x7c));
+		}
+	for (mask=0;mask<16;mask++)
+		for (lo=0;lo<256;lo++)
+			for (hi=0;hi<256;hi++) {
+				expected=0;
+				for (slot=0;slot<8;slot++)
+					en[slot]=0x83;
+				for (slot=1;slot<=3;slot++)
+					if (mask & (1U<<slot))
+						expected |= (((lo>>slot)&1) |
+							(((hi>>slot)&1)<<1)) << (2*slot);
+				assert(gts4l_tm_hits(mask,lo,hi,en)==expected);
+				en[1]=0x82; en[2]=0x81; en[3]=0x03;
+				assert(gts4l_tm_hits(mask,lo,hi,en)==
+				       (expected & ((2U<<2)|(1U<<4))));
+			}
+	puts("M14d3b2b3a multi-slot dispatch and independent comparator masking passed");
+	return 0;
+}
+''')
+print("M14d3b2b3a native atomic multi-slot request and per-comparator interrupt masking generated")
+PY
+cc -O2 -Wall -Wextra -Werror -I"$donor/drivers/thermal" "$dest/m14d3b2b3a-multi-test.c" -o "$dest/m14d3b2b3a-multi-test"
+"$dest/m14d3b2b3a-multi-test" | tee "$dest/m14d3b2b3a-multi-test.log"
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
 config SEC_GTS4LWIFI_PROJECT
@@ -5239,7 +5582,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14d3b2b2"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14d3b2b3a"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -6539,6 +6882,9 @@ EOF
 cat > "$dest/M14D3B2B2-BOOT-GATE.txt" <<'EOF'
 NOT FLASHABLE. Native experimental single-slot, single-shot transaction: threshold_trial module parameter defaults false; no IRQ claim or bank write at probe. Explicit paired whole-degree millidegree thresholds only; bank must be entirely idle and no slot measuring, including owned slots. Refuse optional external HKADC supply configuration, two-channel peripheral subtype and unexplained averaging/status state. Snapshot, configure with readback, enable bank/request, issue conversion strobe. Threaded IRQ reads both status bytes, filters by active slot and enable bits, restores original bank/slot configuration, notifies thermal zone and diagnostic event. No writes to interrupt status. Rollback failures are latched and prohibit rearming; disable IRQ on detected fault. No automatic thresholds, no suspend/wake support, no verified firmware arbitration or status clearing semantics, no continuous multi-slot or configurable-trip ABI, no ICNSS client. Runtime electrical correctness, register readback semantics, error injection, IRQ deassertion and rollback remain unverified. Prior boot blockers remain. Do not boot.
 EOF
+cat > "$dest/M14D3B2B3A-BOOT-GATE.txt" <<'EOF'
+NOT FLASHABLE. Experimental opt-in atomic batch of one to three thermal slots, no thresholds invented or activated at probe. All selected slots snapshotted before writes; configure all blocks before enabling measurements. Each reported enabled comparator is masked separately; the opposite comparator and other slots remain armed until triggered. Restore entire original transaction after all selected comparators are exhausted or on explicit disarm/fault. Per-slot last-event and event counters plus original Samsung thermal-zone type sysfs notification. Existing single-window syntax retained; new batch syntax is whitespace-separated slot/cool_mC/warm_mC triples. Active windows cannot be edited or independently rearmed yet; all slots must initially be idle. Suspend is refused while the transaction owns hardware, not wake-capable monitoring. Original configurable trip ABI, runtime shared bank arbitration including ICNSS, external voltage votes, IRQ deassertion/ack, failure injection and hardware validation remain blockers. No boot image or installer.
+EOF
 # Refresh source manifest to include the actual activated DTS files.
 git add -A
 git diff --cached --stat > "$dest/source-diff-stat.txt"
@@ -6592,6 +6938,7 @@ grep -Eq '[[:space:]]bank_configuration_show$' "$dest/m7-linked-symbols.txt"
 printf 'M14d3b2a native ADC-TM configuration diagnostic linked\n'
 for sym in gts4l_tm_irq threshold_window_store threshold_event_show; do grep -Eq "[[:space:]]${sym}$" "$dest/m7-linked-symbols.txt"; done
 printf 'M14d3b2b2 native ADC-TM transaction interface and IRQ handler linked\n'
+grep -Eq '[[:space:]]gts4l_tm_suspend
 test -s "$out/drivers/thermal/gts4l-adc-tm-measure.o"
 for sym in gts4l_tm_probe gts4l_tm_temp; do grep -Eq "[[:space:]]${sym}$" "$dest/m7-linked-symbols.txt"; done
 printf 'M14d3b1 native ADC-TM measurement driver linked\n'
@@ -6683,5 +7030,100 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M14d3b2b2.
+# No AK3 installer or boot image is produced at M14d3b2b3a.
+(cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
+ "$dest/m7-linked-symbols.txt"
+printf 'M14d3b2b3a multi-slot ADC-TM trial linked\n'
+test -s "$out/drivers/thermal/gts4l-adc-tm-measure.o"
+for sym in gts4l_tm_probe gts4l_tm_temp; do grep -Eq "[[:space:]]${sym}$" "$dest/m7-linked-symbols.txt"; done
+printf 'M14d3b1 native ADC-TM measurement driver linked\n'
+test -s "$out/drivers/thermal/gts4l-pmic-alarm.o"
+for sym in gts4l_alarm_probe gts4l_alarm_irq gts4l_alarm_get_temp; do grep -Eq "[[:space:]]${sym}$" "$dest/m7-linked-symbols.txt"; done
+printf 'M14d3a native PMIC alarm linked\n'
+for sym in reliability_status_show current_status_show; do grep -Eq "[[:space:]]${sym}$" "$dest/m7-linked-symbols.txt"; done
+printf 'M14d2c3 independent LMH algorithm status interfaces linked\n'
+grep -Fxq 'CONFIG_SCHED_WALT=y' "$out/.config"
+grep -Fxq 'CONFIG_PM_OPP=y' "$out/.config"
+for sym in gts4l_lmh_poll gts4l_lmh_irq sched_update_cpu_freq_min_max; do grep -Eq "[[:space:]]${sym}$" "$dest/m7-linked-symbols.txt"; done
+printf 'M14d2c2b LMH IRQ and WALT reporting linked\n'
+test -s "$out/drivers/thermal/gts4l-lmh-observer.o"
+grep -Eq '[[:space:]]gts4l_lmh_probe$' "$dest/m7-linked-symbols.txt"
+printf 'M14d2c2a native LMH observer linked\n'
+grep -Fxq 'CONFIG_QCOM_SCM=y' "$out/.config"
+grep -Fxq 'CONFIG_THERMAL_EMERGENCY_POWEROFF_DELAY_MS=1000' "$out/.config"
+for sym in scm_call2_atomic scm_is_call_available scm_is_secure_device; do grep -Eq "[[:space:]]${sym}$" "$dest/m7-linked-symbols.txt"; done
+printf 'M14d2c1 native SCM interfaces linked; 1000ms emergency fallback configured\n'
+grep -Fxq 'CONFIG_CPU_FREQ=y' "$out/.config"
+test -s "$out/drivers/thermal/gts4l-cold-thermal.o"
+grep -Eq '[[:space:]]gts4l_cold_work$' "$dest/m7-linked-symbols.txt"
+printf 'M14d2b2b native cold controller linked\n'
+grep -Fxq 'CONFIG_HOTPLUG_CPU=y' "$out/.config"
+test -s "$out/drivers/thermal/gts4l-core-thermal.o"
+grep -Eq '[[:space:]]gts4l_core_work$' "$dest/m7-linked-symbols.txt"
+printf 'M14d2b1 native core thermal policy linked\n'
+test -s "$out/drivers/hwmon/sec_thermistor.o"
+grep -Eq '[[:space:]]sec_therm_get_ap_temperature$' "$dest/m7-linked-symbols.txt"
+test -s "$out/drivers/thermal/msm-tsens.o"
+printf 'M14d1 Samsung thermistor ABI and native TSENS compiled\n'
+test -s "$out/drivers/iio/adc/gts4l-pm8998-hc.o"
+grep -Eq '[[:space:]]hc_read_raw$' "$dest/m7-linked-symbols.txt"
+printf 'M14b HC raw IIO provider object and read callback linked\n'
+grep -Eq '[[:space:]]spm_regulator_init$' "$dest/m7-linked-symbols.txt"
+if grep -Eq '[[:space:]]__ksymtab_spm_regulator_init$' "$dest/m7-linked-symbols.txt"; then
+    printf 'M13c.2 SPM init export still present\n' >&2
+    exit 1
+fi
+printf 'M13c.2 SPM init function retained; exported symbol absent\n'
+cp "$out/System.map" "$dest/System.map"
+# Extract the embedded gzip stream directly, with CRC/EOF and both
+# kernel magic markers verified. The old tail|zcat script emitted EPIPE
+# when zcat stopped reading after the embedded member.
+python3 - "$out/arch/arm64/boot/Image.gz" "$dest/m7-embedded.config" <<'PY'
+from pathlib import Path
+import gzip,sys,zlib
+image=Path(sys.argv[1])
+raw=gzip.decompress(image.read_bytes())
+marker=b"IKCFG_ST\x1f\x8b\x08"
+assert raw.count(marker)==1,("embedded config start marker count",raw.count(marker))
+start=raw.index(marker)+8
+decoder=zlib.decompressobj(16+zlib.MAX_WBITS)
+config=decoder.decompress(raw[start:])+decoder.flush()
+assert decoder.eof,"truncated embedded config gzip stream"
+assert decoder.unused_data.startswith(b"IKCFG_ED"),"missing embedded config end marker"
+assert config.startswith(b"#"),"unexpected embedded config format"
+Path(sys.argv[2]).write_bytes(config)
+print("M13c.1 embedded config gzip CRC, stream end and both markers verified")
+PY
+cmp "$out/.config" "$dest/m7-embedded.config"
+# Kbuild may rewrite .config during compiler checks. Publish the effective
+# configuration only after linking and verify the actual artifact bytes.
+cp "$out/.config" "$dest/kernel.config"
+diff -u "$dest/requested-kernel.config" "$dest/kernel.config" > "$dest/m9-config-normalization.diff" || test "$?" = 1
+cmp "$dest/kernel.config" "$dest/m7-embedded.config"
+if grep -Fxq "CONFIG_LTO_CLANG=y" "$dest/kernel.config"; then exit 1; fi
+printf "M9 effective config matches embedded binary\n"
+# Recheck all critical options after compiler normalization.
+while IFS="=" read -r opt state; do
+    test "$state" = enabled
+    grep -Fxq "CONFIG_$opt=y" "$dest/kernel.config"
+done < "$dest/critical-config.txt"
+gzip -t "$out/arch/arm64/boot/Image.gz"
+# Correlate literal compatible candidates with built object files. This is
+# evidence of compilation only; probe and module/runtime compatibility remain untested.
+python3 - "$out" "$dest" <<'PY'
+from pathlib import Path
+import csv, sys
+out,dest=map(Path,sys.argv[1:])
+with (dest/"m7-dt-compatible.tsv").open() as f, (dest/"m7-dt-compiled-candidates.tsv").open("w") as g:
+    r=csv.DictReader(f,delimiter="\t")
+    w=csv.writer(g,delimiter="\t",lineterminator="\n")
+    w.writerow(["dtb","node","enabled","compatible","compiled_object_candidates"])
+    for row in r:
+        files=[p for p in row["literal_source_candidates"].split(";") if p.endswith(".c") and (out/Path(p).with_suffix(".o")).exists()]
+        w.writerow([row["dtb"],row["node"],row["enabled"],row["compatible"],";".join(files)])
+PY
+cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
+cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
+# Even successful linking does not establish panel, power or vendor ABI compatibility.
+# No AK3 installer or boot image is produced at M14d3b2b3a.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
