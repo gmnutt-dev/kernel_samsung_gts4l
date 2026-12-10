@@ -3099,6 +3099,32 @@ static void __mdss_fb_copy_fence(struct msm_sync_pt_data *sync_pt_data,
 	mutex_unlock(&sync_pt_data->sync_mutex);
 }
 
+/* Stage 8H: distinguish fence waits from successful frame progress. */
+static atomic64_t stage8h_fence_timeouts = ATOMIC64_INIT(0);
+static atomic64_t stage8h_fence_failures = ATOMIC64_INIT(0);
+static atomic64_t stage8h_timeline_steps = ATOMIC64_INIT(0);
+static atomic64_t stage8h_timeline_no_commit = ATOMIC64_INIT(0);
+static atomic64_t stage8h_release_installed = ATOMIC64_INIT(0);
+static atomic64_t stage8h_release_legacy = ATOMIC64_INIT(0);
+static bool stage8h_install_release_only = true;
+module_param_named(stage8h_install_release_only, stage8h_install_release_only, bool, 0644);
+
+static int stage8h_fence_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE,
+		"fence_timeouts=%lld fence_failures=%lld timeline_steps=%lld timeline_no_commit=%lld release_installed=%lld release_legacy=%lld\n",
+		(long long)atomic64_read(&stage8h_fence_timeouts),
+		(long long)atomic64_read(&stage8h_fence_failures),
+		(long long)atomic64_read(&stage8h_timeline_steps),
+		(long long)atomic64_read(&stage8h_timeline_no_commit),
+		(long long)atomic64_read(&stage8h_release_installed),
+		(long long)atomic64_read(&stage8h_release_legacy));
+}
+static const struct kernel_param_ops stage8h_fence_ops = {
+	.get = stage8h_fence_get,
+};
+module_param_cb(stage8h_fence_stats, &stage8h_fence_ops, NULL, 0444);
+
 static int __mdss_fb_wait_for_fence_sub(struct msm_sync_pt_data *sync_pt_data,
 	struct sync_fence **fences, int fence_cnt)
 {
@@ -3129,6 +3155,8 @@ static int __mdss_fb_wait_for_fence_sub(struct msm_sync_pt_data *sync_pt_data,
 					wait_ms);
 
 		ret = sync_fence_wait(fences[i], wait_ms);
+		if (ret == -ETIME)
+			atomic64_inc(&stage8h_fence_timeouts);
 #if defined(CONFIG_FB_MSM_MDSS_SAMSUNG)
 		if (ret == -ETIME) {
 			struct sync_pt *pt = container_of(fences[i]->cbs[0].sync_pt, struct sync_pt, base);
@@ -3148,13 +3176,13 @@ static int __mdss_fb_wait_for_fence_sub(struct msm_sync_pt_data *sync_pt_data,
 			if (pt)
 				timeline = sync_pt_parent(pt);
 
-			if (timeline->name)
+			if (timeline)
 				ss_inc_ftout_debug(timeline->name);
 
 			if (sync_pt_data)
 				mdss_fb_signal_timeline(sync_pt_data);
+			ret = sync_fence_wait(fences[i], wait_ms);
 		}
-		ret = sync_fence_wait(fences[i], wait_ms);
 #endif
 		if (ret == -ETIME) {
 			wait_jf = timeout - jiffies;
@@ -3185,6 +3213,7 @@ static int __mdss_fb_wait_for_fence_sub(struct msm_sync_pt_data *sync_pt_data,
 	}
 
 	if (ret < 0) {
+		atomic64_inc(&stage8h_fence_failures);
 		if (sync_pt_data)
 			pr_err("%s: sync_fence_wait failed! ret = %x\n",
 					sync_pt_data->fence_name, ret);
@@ -3224,12 +3253,14 @@ void mdss_fb_signal_timeline(struct msm_sync_pt_data *sync_pt_data)
 			sync_pt_data->timeline) {
 		sw_sync_timeline_inc(sync_pt_data->timeline, 1);
 		sync_pt_data->timeline_value++;
+		atomic64_inc(&stage8h_timeline_steps);
 
 		pr_debug("%s: buffer signaled! timeline val=%d remaining=%d\n",
 			sync_pt_data->fence_name, sync_pt_data->timeline_value,
 			atomic_read(&sync_pt_data->commit_cnt));
 		MDSS_XLOG(sync_pt_data->timeline_value, atomic_read(&sync_pt_data->commit_cnt), 0x11);
 	} else {
+		atomic64_inc(&stage8h_timeline_no_commit);
 		pr_debug("%s timeline signaled without commits val=%d\n",
 			sync_pt_data->fence_name, sync_pt_data->timeline_value);
 		MDSS_XLOG(sync_pt_data->timeline_value, atomic_read(&sync_pt_data->commit_cnt), 0x22);
@@ -4585,10 +4616,17 @@ static int mdss_fb_handle_buf_sync_ioctl(struct msm_sync_pt_data *sync_pt_data,
 	}
 
 	if (!(buf_sync->flags & MDP_BUF_SYNC_FLAG_RETIRE_FENCE)) {
-		/* R1 isolation: restore Stage 8B behavior, including the
-		 * unresolved fence/descriptor leak. Count requests only.
-		 */
 		atomic64_inc(&stage8cr1_release_only_requests);
+		/* Match the release+retire path: transfer the reserved fd
+		 * and fence ownership to userspace. Never signal early.
+		 * Legacy switch is for short regression isolation only.
+		 */
+		if (READ_ONCE(stage8h_install_release_only)) {
+			sync_fence_install(rel_fence, rel_fen_fd);
+			atomic64_inc(&stage8h_release_installed);
+		} else {
+			atomic64_inc(&stage8h_release_legacy);
+		}
 		goto skip_retire_fence;
 	}
 
