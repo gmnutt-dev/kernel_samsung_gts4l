@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M10: activate RPM transport and GCC in non-flashable trial DTBs. Samsung hardware graft onto the OnePlus CAF 4.14 kernel.
+# M10.1: complete disabled-node RPM clock mappings. Samsung hardware graft onto the OnePlus CAF 4.14 kernel.
 # Never flash this integration trial: compiling is not proof of board compatibility.
 set -euo pipefail
 dest="$(realpath "$1")"
@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M10\nstatus=RPM/GCC provider activation trial, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M10.1\nstatus=RPM/GCC provider activation trial, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -1037,6 +1037,7 @@ aliases={
  "cxo_dwc3_clk":"CXO_SMD_DWC3_CLK","cxo_lpm_clk":"CXO_SMD_LPM_CLK",
  "cxo_pil_lpass_clk":"CXO_SMD_PIL_LPASS_CLK","cxo_pil_ssc_clk":"CXO_SMD_PIL_SSC_CLK",
  "ipa_clk":"RPM_SMD_IPA_CLK","ce1_clk":"RPM_SMD_CE1_CLK","qdss_clk":"RPM_SMD_QDSS_CLK",
+ "qdss_a_clk":"RPM_SMD_QDSS_A_CLK","rf_clk3":"RPM_SMD_RF_CLK3","rf_clk3_pin":"RPM_SMD_RF_CLK3_PIN",
  "ln_bb_clk1":"RPM_SMD_LN_BB_CLK1","ln_bb_clk2":"RPM_SMD_LN_BB_CLK2","rf_clk2_pin":"RPM_SMD_RF_CLK2_PIN",
  "aggre1_noc_clk":"RPM_SMD_AGGR1_NOC_CLK","aggre1_noc_a_clk":"RPM_SMD_AGGR1_NOC_A_CLK",
  "aggre2_noc_clk":"RPM_SMD_AGGR2_NOC_CLK","aggre2_noc_a_clk":"RPM_SMD_AGGR2_NOC_A_CLK",
@@ -1294,7 +1295,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m10"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m10.1"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -1763,5 +1764,5 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M10.
+# No AK3 installer or boot image is produced at M10.1.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
