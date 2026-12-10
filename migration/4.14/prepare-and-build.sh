@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M14a\nstatus=Samsung battery ADC and thermal policy audit, no activation, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M14b\nstatus=PM8998 HC raw IIO provider and battery channel binding trial, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -1922,6 +1922,324 @@ r=subprocess.run(["git","grep","--untracked","-n","-w","spm_regulator_init","--"
 (dest/"m13c2-spm-init-references.txt").write_text(r.stdout)
 print("M13c.2 removed init-only SPM symbol export; original arch_initcall retained")
 PY
+# M14b: PM8998 HC raw-code provider. Do not alias ADC5 or non-HC VADC.
+# Retain old DT calibration/decimation encodings and the HC data-hold
+# protocol. No processed thermistor temperatures or fabricated channels.
+python3 - "$donor" "$samsung" <<'PY'
+from pathlib import Path
+import sys,re
+root,old=map(Path,sys.argv[1:])
+legacy=(old/"drivers/hwmon/qpnp-adc-voltage.c").read_text()
+hdr=(old/"include/linux/qpnp/qpnp-adc.h").read_text()
+for key,num in [("QPNP_VADC_HC1_STATUS1",8),("QPNP_VADC_HC1_DATA_HOLD_CTL",0x3f),("QPNP_VADC_HC1_ADC_DIG_PARAM",0x42),("QPNP_VADC_HC1_FAST_AVG_CTL",0x43),("QPNP_VADC_HC1_ADC_CH_SEL_CTL",0x44),("QPNP_VADC_HC1_DELAY_CTL",0x45),("QPNP_VADC_EN_CTL1",0x46),("QPNP_VADC_HC1_DATA0",0x50),("QPNP_VADC_HC1_DATA1",0x51),("QPNP_VADC_HC1_DATA_CHECK_USR",0x8000),("QPNP_VADC_ACCESS",0xd0),("QPNP_VADC_ACCESS_DATA",0xa5),("QPNP_VADC_PERH_RESET_CTL3",0xda)]:
+    m=re.search(r"^#define\s+"+key+r"\s+(0x[0-9a-fA-F]+)\b",legacy,re.M)
+    assert m and int(m[1],16)==num,(key,num)
+for key,num in [("VADC_VREF_GND",0),("VADC_CALIB_VREF_1P25",1),("VADC_CALIB_VREF",2),("VADC_AMUX_THM4_PU2",0x50),("VADC_AMUX2_GPIO_PU2",0x53),("VADC_AMUX3_GPIO_PU2",0x54),("VADC_AMUX4_GPIO_PU2",0x55)]:
+    m=re.search(r"\b"+key+r"\s*=\s*(0x[0-9a-fA-F]+|\d+)",hdr)
+    assert m and int(m[1],0)==num,(key,num)
+adc=root/"drivers/iio/adc"
+(adc/"gts4l-pm8998-hc.c").write_text(r'''// SPDX-License-Identifier: GPL-2.0
+/*
+ * PM8998 HC VADC raw IIO adapter for Samsung gts4l.
+ * Register definitions and conversion protocol derived from Qualcomm's
+ * qpnp-adc-voltage.c (Samsung 4.4 source).
+ */
+#include <linux/bitops.h>
+#include <linux/delay.h>
+#include <linux/err.h>
+#include <linux/iio/iio.h>
+#include <linux/kernel.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/regmap.h>
+
+#define HC_STATUS 0x08
+#define HC_HOLD 0x3f
+#define HC_DIG 0x42
+#define HC_ENABLE 0x46
+#define HC_DATA 0x50
+#define HC_ACCESS 0xd0
+#define HC_RESET 0xda
+#define HC_MAX_CODE 0x7fff
+#define HC_ABSOLUTE 2
+#define HC_RATIOMETRIC 1
+
+struct hc_channel {
+	u8 channel, calibration, cal_val, decimation, settle, average;
+};
+struct hc_adc {
+	struct regmap *map;
+	struct mutex lock;
+	u32 base;
+	unsigned int count;
+	struct hc_channel *props;
+	bool calibrated;
+	bool faulted;
+};
+
+static int hc_convert(struct hc_adc *adc, const struct hc_channel *p, int *val)
+{
+	u8 buf[6], data[2];
+	unsigned int status;
+	int rc, cleanup, i;
+
+	if (adc->faulted)
+		return -EIO;
+	rc = regmap_bulk_read(adc->map, adc->base + HC_DIG, buf, 6);
+	if (rc)
+		return rc;
+	buf[0] = (buf[0] & ~(BIT(6) | 0x30 | 0x0c)) |
+		(p->cal_val << 6) | (p->calibration << 4) |
+		(p->decimation << 2);
+	buf[1] = (buf[1] & ~7) | p->average;
+	buf[2] = p->channel;
+	buf[3] = (buf[3] & ~0xf) | p->settle;
+	buf[4] |= BIT(7);
+	buf[5] |= BIT(7);
+	rc = regmap_bulk_write(adc->map, adc->base + HC_DIG, buf, 6);
+	if (rc)
+		goto out;
+	/* Bounded polling, following the original HC status protocol. */
+	for (i = 0; i < 1600; i++) {
+		rc = regmap_read(adc->map, adc->base + HC_STATUS, &status);
+		if (rc)
+			goto out;
+		if ((status & 3) == 1)
+			break;
+		usleep_range(213, 214);
+	}
+	if (i == 1600) {
+		rc = -ETIMEDOUT;
+		goto out;
+	}
+	rc = regmap_update_bits(adc->map, adc->base + HC_HOLD, BIT(1), BIT(1));
+	if (rc)
+		goto out;
+	rc = regmap_bulk_read(adc->map, adc->base + HC_DATA, data, 2);
+	if (!rc) {
+		*val = ((unsigned int)data[1] << 8) | data[0];
+		if (*val > HC_MAX_CODE)
+			rc = -EIO;
+	}
+out:
+	/* Always disable conversion and release hold, even on read errors. */
+	cleanup = regmap_write(adc->map, adc->base + HC_ENABLE, 0);
+	if (cleanup) {
+		adc->faulted = true;
+		if (!rc)
+			rc = cleanup;
+	}
+	cleanup = regmap_update_bits(adc->map, adc->base + HC_HOLD, BIT(1), 0);
+	if (cleanup) {
+		adc->faulted = true;
+		if (!rc)
+			rc = cleanup;
+	}
+	return rc;
+}
+
+static int hc_check_references(struct hc_adc *adc)
+{
+	struct hc_channel p = { .decimation = 2, .cal_val = 0 };
+	int ref, ground, rc, mode;
+
+	/* Explicitly initialize calibration mode rather than using the
+	 * uninitialized legacy HC calibration structure. Both reference
+	 * pairs must produce a positive span before exposing samples.
+	 * Raw codes require no software offset/gain scaling. */
+	for (mode = HC_ABSOLUTE; mode >= HC_RATIOMETRIC; mode--) {
+		p.calibration = mode;
+		p.channel = mode == HC_ABSOLUTE ? 1 : 2;
+		rc = hc_convert(adc, &p, &ref);
+		if (rc)
+			return rc;
+		p.channel = 0;
+		rc = hc_convert(adc, &p, &ground);
+		if (rc)
+			return rc;
+		if (ref <= ground)
+			return -EIO;
+	}
+	adc->calibrated = true;
+	return 0;
+}
+
+static int hc_read_raw(struct iio_dev *indio,
+		       const struct iio_chan_spec *chan,
+		       int *val, int *val2, long mask)
+{
+	struct hc_adc *adc = iio_priv(indio);
+	int rc = 0;
+
+	if (mask != IIO_CHAN_INFO_RAW)
+		return -EINVAL;
+	mutex_lock(&adc->lock);
+	if (!adc->calibrated)
+		rc = hc_check_references(adc);
+	if (!rc)
+		rc = hc_convert(adc, &adc->props[chan->address], val);
+	mutex_unlock(&adc->lock);
+	return rc ? rc : IIO_VAL_INT;
+}
+
+static int hc_xlate(struct iio_dev *indio, const struct of_phandle_args *spec)
+{
+	struct hc_adc *adc = iio_priv(indio);
+	unsigned int i;
+
+	if (spec->args_count != 1)
+		return -EINVAL;
+	for (i = 0; i < adc->count; i++)
+		if (adc->props[i].channel == spec->args[0])
+			return i;
+	return -EINVAL;
+}
+
+static const struct iio_info hc_info = {
+	.driver_module = THIS_MODULE,
+	.read_raw = hc_read_raw,
+	.of_xlate = hc_xlate,
+};
+
+static int hc_read_prop(struct device_node *node, const char *key,
+			u8 *out, u32 max, bool optional)
+{
+	u32 value = 0;
+	int rc;
+
+	rc = of_property_read_u32(node, key, &value);
+	if (rc && (!optional || of_find_property(node, key, NULL)))
+		return rc;
+	if (value > max)
+		return -EINVAL;
+	*out = value;
+	return 0;
+}
+
+static int hc_parse_channel(struct device_node *node, struct hc_channel *p)
+{
+	const char *cal;
+	int rc;
+
+	rc = hc_read_prop(node, "reg", &p->channel, 255, false);
+	if (rc)
+		return rc;
+	rc = of_property_read_string(node, "qcom,calibration-type", &cal);
+	if (rc)
+		return rc;
+	if (!strcmp(cal, "ratiometric"))
+		p->calibration = HC_RATIOMETRIC;
+	else if (!strcmp(cal, "absolute"))
+		p->calibration = HC_ABSOLUTE;
+	else
+		return -EINVAL;
+	rc = hc_read_prop(node, "qcom,decimation", &p->decimation, 3, false);
+	if (rc)
+		return rc;
+	rc = hc_read_prop(node, "qcom,hw-settle-time", &p->settle, 15, false);
+	if (rc)
+		return rc;
+	rc = hc_read_prop(node, "qcom,fast-avg-setup", &p->average, 7, false);
+	if (rc)
+		return rc;
+	return hc_read_prop(node, "qcom,cal-val", &p->cal_val, 1, true);
+}
+
+static int hc_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct device_node *node = dev->of_node, *child;
+	struct iio_dev *indio;
+	struct hc_adc *adc;
+	struct iio_chan_spec *chans;
+	unsigned int i = 0, j, reset;
+	u32 v;
+	int rc;
+
+	indio = devm_iio_device_alloc(dev, sizeof(*adc));
+	if (!indio)
+		return -ENOMEM;
+	adc = iio_priv(indio);
+	adc->map = dev_get_regmap(dev->parent, NULL);
+	if (!adc->map)
+		return -EPROBE_DEFER;
+	if (of_property_read_u32(node, "reg", &adc->base) ||
+	    adc->base != 0x3100 ||
+	    of_property_read_u32(node, "qcom,adc-bit-resolution", &v) ||
+	    v != 15 ||
+	    of_property_read_u32(node, "qcom,adc-vdd-reference", &v) ||
+	    v != 1875)
+		return -EINVAL;
+	adc->count = of_get_available_child_count(node);
+	if (!adc->count || adc->count > 256)
+		return -EINVAL;
+	chans = devm_kcalloc(dev, adc->count, sizeof(*chans), GFP_KERNEL);
+	adc->props = devm_kcalloc(dev, adc->count, sizeof(*adc->props), GFP_KERNEL);
+	if (!chans || !adc->props)
+		return -ENOMEM;
+	mutex_init(&adc->lock);
+	for_each_available_child_of_node(node, child) {
+		rc = hc_parse_channel(child, &adc->props[i]);
+		if (rc)
+			goto bad_child;
+		for (j = 0; j < i; j++)
+			if (adc->props[j].channel == adc->props[i].channel) {
+				rc = -EINVAL;
+				goto bad_child;
+			}
+		chans[i].type = IIO_VOLTAGE;
+		chans[i].indexed = 1;
+		chans[i].channel = adc->props[i].channel;
+		chans[i].address = i;
+		chans[i].info_mask_separate = BIT(IIO_CHAN_INFO_RAW);
+		i++;
+	}
+	/* Original secure warm-reset programming sequence. */
+	rc = regmap_write(adc->map, adc->base + HC_ACCESS, 0xa5);
+	if (rc)
+		return rc;
+	rc = regmap_read(adc->map, adc->base + HC_RESET, &reset);
+	if (rc)
+		return rc;
+	rc = regmap_write(adc->map, adc->base + HC_ACCESS, 0xa5);
+	if (rc)
+		return rc;
+	rc = regmap_write(adc->map, adc->base + HC_RESET, reset | BIT(2));
+	if (rc)
+		return rc;
+	indio->dev.parent = dev;
+	indio->dev.of_node = node;
+	indio->name = "gts4l-pm8998-hc";
+	indio->info = &hc_info;
+	indio->modes = INDIO_DIRECT_MODE;
+	indio->channels = chans;
+	indio->num_channels = adc->count;
+	return devm_iio_device_register(dev, indio);
+bad_child:
+	of_node_put(child);
+	return rc;
+}
+
+static const struct of_device_id hc_match[] = {
+	{ .compatible = "samsung,gts4l-pm8998-hc-vadc" },
+	{ }
+};
+static struct platform_driver hc_driver = {
+	.probe = hc_probe,
+	.driver = {
+		.name = "gts4l-pm8998-hc",
+		.of_match_table = hc_match,
+	},
+};
+module_platform_driver(hc_driver);
+MODULE_LICENSE("GPL v2");
+''')
+p=adc/"Makefile"
+p.write_text(p.read_text()+"\nobj-$(CONFIG_SEC_GTS4LWIFI_PROJECT) += gts4l-pm8998-hc.o\n")
+print("M14b PM8998 HC raw IIO provider generated; original register and channel definitions verified")
+PY
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
 config SEC_GTS4LWIFI_PROJECT
@@ -2051,11 +2369,12 @@ scripts/config --file "$out/.config" \
     --enable USB --enable USB_GADGET --enable USB_DWC3 \
     --enable USB_DWC3_DUAL_ROLE --enable USB_DWC3_MSM \
     --disable USB_DWC3_QCOM --disable USB_DWC3_OF_SIMPLE \
+    --enable IIO --enable REGMAP_SPMI \
     --enable IKCONFIG --enable IKCONFIG_PROC --enable ZRAM \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14a"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14b"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -2870,6 +3189,23 @@ for dtb in sorted(dest.glob("*.dtb")):
     assert cells(bp["battery,swelling_drop_float_voltage"])==[4150]
     assert all(final13c[p]==m11before[p] for p in final13c if p==bat or p.startswith(vadc+"/") or p.startswith(tm+"/") or p in (vadc,tm))
     print("M14a",dtb.name,"4 thermistor mappings identified; 92 calibration points; battery and HC ADC/ADC-TM policy unchanged")
+    # Trial provider binding; original channel properties are preserved.
+    # No processed-voltage or nonexistent channel mapping is fabricated.
+    put(vadc,"compatible","samsung,gts4l-pm8998-hc-vadc",typ="s")
+    put(vadc,"#io-channel-cells",1)
+    put(bat,"io-channels",vh,0x54,vh,0x50,vh,0x55,vh,0x53)
+    put(bat,"io-channel-names","adc-temp","adc-chg-temp","adc-blkt-temp","adc-slave-chg-temp",typ="s")
+    final14b=parse(dtb)
+    assert all(final14b[p]==v for p,v in final13c.items() if p not in (vadc,bat))
+    assert {k:v for k,v in final14b[vadc].items() if k not in ("compatible","#io-channel-cells")}=={k:v for k,v in vp.items() if k!="compatible"}
+    assert {k:v for k,v in final14b[bat].items() if k not in ("io-channels","io-channel-names")}==bp
+    assert cells(final14b[bat]["io-channels"])==[vh,0x54,vh,0x50,vh,0x55,vh,0x53]
+    assert final14b[bat]["io-channel-names"]==b"adc-temp\0adc-chg-temp\0adc-blkt-temp\0adc-slave-chg-temp\0"
+    with (dest/(dtb.stem+".m14b.dtc.log")).open("w") as err:
+        subprocess.run(["dtc","-I","dtb","-O","dts","-o",str(target),str(dtb)],stderr=err,check=True)
+        subprocess.run(["dtc","-I","dts","-O","dtb","-o",str(dtb),str(target)],stderr=err,check=True)
+    assert parse(dtb)==final14b,(dtb,"M14b DT roundtrip changed properties")
+    print("M14b",dtb.name,"HC IIO provider and four raw thermistor mappings activated in trial DTB; legacy ADC-TM unchanged")
     print("M11",dtb.name,"redirects",len(m11changes),"unmapped activated-provider references",len(m11unmapped),"active",sum(x[3].startswith("ACTIVE") for x in m11unmapped))
 
     report.extend((dtb.name,*x) for x in changes)
@@ -2910,6 +3246,9 @@ NOT FLASHABLE. M13c.1 eliminated both build tooling errors and exposed the sole 
 EOF
 cat > "$dest/M14A-BOOT-GATE.txt" <<'EOF'
 NOT FLASHABLE. M14a audits the original PM8998 HC VADC and ADC-TM providers and Samsung raw-code thermistor tables, records legacy provider consumers and checks preserved battery charging policy. No ADC binding is activated. Required battery, charger, blanket and slave thermistors use channel IDs 0x54,0x50,0x55,0x53. Native IIO provider must preserve HC register programming, calibration, conversion and raw code semantics. Legacy ADC-TM clients (thermal, ICNSS and others) need separate review. Battery ID and VBAT voltage paths are not assumed supported by this board's HC DT channels. ADC failure propagation into charging decisions remains a boot blocker. No battery/thermal limits changed.
+EOF
+cat > "$dest/M14B-BOOT-GATE.txt" <<'EOF'
+NOT FLASHABLE. M14b adds a PM8998-specific raw-only IIO provider with original HC register sequence, raw code validity, bounded polling, hold/disable cleanup and explicit reference pair checks. Trial DTBs map four original Samsung thermistors only; no processed temperature or voltage scaling, no invented channels. The explicit reference check and polling instead of IRQ are deliberate trial choices and need real hardware validation. Legacy VADC users, ADC-TM, calibration compatibility, charging fault propagation, warm-reset/PM behavior and thermal protection remain unvalidated. Do not boot or charge with this trial.
 EOF
 # Refresh source manifest to include the actual activated DTS files.
 git add -A
@@ -2960,6 +3299,9 @@ printf 'M13c.2 section mismatch gate PASSED\n'
 # Validate the independently rebuilt binary and its embedded config.
 "${CROSS_COMPILE}readelf" -h "$out/vmlinux" > "$dest/m7-elf-header.txt"
 "${CROSS_COMPILE}nm" --defined-only "$out/vmlinux" > "$dest/m7-linked-symbols.txt"
+test -s "$out/drivers/iio/adc/gts4l-pm8998-hc.o"
+grep -Eq '[[:space:]]hc_read_raw$' "$dest/m7-linked-symbols.txt"
+printf 'M14b HC raw IIO provider object and read callback linked\n'
 grep -Eq '[[:space:]]spm_regulator_init$' "$dest/m7-linked-symbols.txt"
 if grep -Eq '[[:space:]]__ksymtab_spm_regulator_init$' "$dest/m7-linked-symbols.txt"; then
     printf 'M13c.2 SPM init export still present\n' >&2
@@ -3017,5 +3359,5 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M14a.
+# No AK3 installer or boot image is produced at M14b.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
