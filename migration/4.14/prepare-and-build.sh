@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M14b\nstatus=PM8998 HC raw IIO provider and battery channel binding trial, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M14c\nstatus=Samsung battery raw ADC error propagation and charging interlock trial, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -2240,6 +2240,215 @@ p=adc/"Makefile"
 p.write_text(p.read_text()+"\nobj-$(CONFIG_SEC_GTS4LWIFI_PROJECT) += gts4l-pm8998-hc.o\n")
 print("M14b PM8998 HC raw IIO provider generated; original register and channel definitions verified")
 PY
+# M14c: raw IIO return codes and battery thermal fault propagation.
+# Deliberately latch an ADC failure for this trial; no automatic charging
+# restart on stale readings. Board policies/thresholds remain unchanged.
+python3 - "$donor" "$dest" <<'PY'
+from pathlib import Path
+import sys,re
+root,dest=map(Path,sys.argv[1:])
+base=root/"drivers/battery_v2"
+def edit(s,a,b):
+    assert s.count(a)==1,(a,s.count(a))
+    return s.replace(a,b)
+ink=(root/"drivers/iio/inkern.c").read_text()
+assert "ret = iio_channel_read(chan, val, NULL, IIO_CHAN_INFO_RAW);" in ink
+provider=(root/"drivers/iio/adc/gts4l-pm8998-hc.c").read_text()
+assert "return rc ? rc : IIO_VAL_INT;" in provider
+p=base/"sec_adc.c"
+s=p.read_text()
+s=edit(s,'#include "include/sec_adc.h"','#include "include/sec_adc.h"\n#include <linux/iio/iio.h>')
+a=s.index("    adc = iio_channel_get(battery->dev, gts4l_adc_names[channel]);")
+b=s.index("\n}\n",a)
+s=s[:a]+r'''    /* Raw-only HC provider; never let IIO fall back to raw values
+     * presented as processed voltage for nonexistent board channels. */
+    if (channel == SEC_BAT_ADC_CHANNEL_BAT_CHECK ||
+        channel == SEC_BAT_ADC_CHANNEL_INBAT_VOLTAGE)
+        return -EOPNOTSUPP;
+    adc = iio_channel_get(battery->dev, gts4l_adc_names[channel]);
+    if (IS_ERR(adc))
+        return PTR_ERR(adc);
+    for (tries = 0; tries < RETRY_CNT; tries++) {
+        ret = iio_read_channel_raw(adc, &data);
+        if (ret == IIO_VAL_INT)
+            break;
+        if (ret >= 0)
+            ret = -EINVAL;
+    }
+    iio_channel_release(adc);
+    if (ret != IIO_VAL_INT)
+        return ret < 0 ? ret : -EIO;
+    if (data < 0 || data > 0x7fff)
+        return -ERANGE;
+    return data;'''+s[b:]
+a="\tint i = 0;\n\n\tfor (i = 0; i < count; i++) {"
+s=edit(s,a,"\tint i = 0;\n\n\tif (count < 3 || count > 1024)\n\t\treturn -EINVAL;\n\tfor (i = 0; i < count; i++) {")
+s=edit(s,"\tif (temp_adc < 0)\n\t\treturn true;","\tif (temp_adc < 0)\n\t\treturn false;")
+a="\tif (temp_adc_table[0].adc >= temp_adc) {"
+s=edit(s,a,r'''	/* Keep the legacy fixed ambient value separate; it is not a
+	 * physical sensor. Reject missing, invalid or out-of-table
+	 * physical thermistor data instead of silently clamping a fault. */
+	if (!temp_adc_table || temp_adc_table_size < 2)
+		return false;
+	if (channel != SEC_BAT_ADC_CHANNEL_TEMP_AMBIENT) {
+		unsigned int n;
+
+		for (n = 1; n < temp_adc_table_size; n++)
+			if (temp_adc_table[n - 1].adc >= temp_adc_table[n].adc)
+				return false;
+		if (temp_adc < temp_adc_table[0].adc ||
+		    temp_adc > temp_adc_table[temp_adc_table_size - 1].adc)
+			return false;
+	}
+'''+a)
+p.write_text(s)
+p=base/"include/sec_battery.h"
+s=p.read_text()
+s=edit(s,"\tint temperature;\t/* battery temperature */","\tstruct mutex gts4l_temp_lock;\n\tbool gts4l_adc_fault;\n\tint temperature;\t/* battery temperature */")
+p.write_text(s)
+p=base/"sec_battery.c"
+s=p.read_text()
+a="static int sec_bat_set_charge("
+s=edit(s,a,r'''/* A coherent complete sample is required before charging is allowed.
+ * Failed measurements latch the interlock until reboot for this trial.
+ * The original fixed ambient reading is retained separately and is not
+ * counted as a physical sensor. */
+static bool gts4l_bat_sample(struct sec_battery_info *battery)
+{
+	union power_supply_propval bat, chg, slave, blkt, amb;
+	bool ok = false;
+
+	mutex_lock(&battery->gts4l_temp_lock);
+	if (READ_ONCE(battery->gts4l_adc_fault))
+		goto out;
+	if (battery->pdata->thermal_source != SEC_BATTERY_THERMAL_SOURCE_ADC ||
+	    !battery->pdata->chg_thermal_source ||
+	    !battery->pdata->slave_thermal_source ||
+	    !battery->pdata->blkt_thermal_source ||
+	    battery->pdata->usb_thermal_source ||
+	    battery->pdata->wpc_thermal_source ||
+	    battery->pdata->coil_thermal_source)
+		goto fault;
+	if (!sec_bat_get_value_by_adc(battery, SEC_BAT_ADC_CHANNEL_TEMP, &bat) ||
+	    !sec_bat_get_value_by_adc(battery, SEC_BAT_ADC_CHANNEL_CHG_TEMP, &chg) ||
+	    !sec_bat_get_value_by_adc(battery, SEC_BAT_ADC_CHANNEL_SLAVE_CHG_TEMP, &slave) ||
+	    !sec_bat_get_value_by_adc(battery, SEC_BAT_ADC_CHANNEL_BLKT_TEMP, &blkt) ||
+	    !sec_bat_get_value_by_adc(battery, SEC_BAT_ADC_CHANNEL_TEMP_AMBIENT, &amb))
+		goto fault;
+	battery->temperature = bat.intval;
+	battery->chg_temp = chg.intval;
+	battery->slave_chg_temp = slave.intval;
+	battery->blkt_temp = blkt.intval;
+	battery->temper_amb = amb.intval;
+	ok = true;
+	goto out;
+fault:
+	WRITE_ONCE(battery->gts4l_adc_fault, true);
+	dev_err(battery->dev, "ADC thermal sample invalid; charging interlock latched\n");
+out:
+	mutex_unlock(&battery->gts4l_temp_lock);
+	return ok;
+}
+
+/* The vendor macro discards errors. Keep real return codes for the
+ * charging command, and do not mistake an absent provider for success. */
+static int gts4l_charge_command(const char *name, int mode)
+{
+	struct power_supply *psy;
+	union power_supply_propval val = { .intval = mode };
+	int rc;
+
+	psy = get_power_supply_by_name(name);
+	if (!psy)
+		return -ENODEV;
+	if (!psy->desc->set_property)
+		rc = -EOPNOTSUPP;
+	else
+		rc = psy->desc->set_property(psy,
+				POWER_SUPPLY_PROP_CHARGING_ENABLED, &val);
+	power_supply_put(psy);
+	return rc;
+}
+
+'''+a)
+start=s.index(a);end=s.index("\n}\n",start)+3
+fn=s[start:end]
+fn=edit(fn,"\tstruct timespec ts = {0, };","\tstruct timespec ts = {0, };\n\tint charger_rc, fg_rc;\n\tbool refused = false;")
+a1="\tif (battery->cable_type == SEC_BATTERY_CABLE_HMT_CONNECTED)\n\t\treturn 0;"
+fn=edit(fn,a1,r'''	/* Gate every normal charge-enable request, not just monitor work.
+	 * Use the original battery thresholds; do not begin charging on
+	 * an invalid sample or a known unsafe battery temperature. */
+	if (chg_mode == SEC_BAT_CHG_MODE_CHARGING &&
+	    (!gts4l_bat_sample(battery) ||
+	     battery->temperature >= battery->temp_high_threshold ||
+	     battery->temperature <= battery->temp_low_threshold ||
+	     READ_ONCE(battery->gts4l_adc_fault))) {
+		chg_mode = SEC_BAT_CHG_MODE_CHARGING_OFF;
+		refused = true;
+		if (battery->status != POWER_SUPPLY_STATUS_DISCHARGING)
+			battery->status = POWER_SUPPLY_STATUS_NOT_CHARGING;
+	}
+	if (battery->cable_type == SEC_BATTERY_CABLE_HMT_CONNECTED &&
+	    !READ_ONCE(battery->gts4l_adc_fault) && !refused)
+		return 0;''')
+a1="\tval.intval = chg_mode;\n\tpsy_do_property(battery->pdata->charger_name, set,\n\t\tPOWER_SUPPLY_PROP_CHARGING_ENABLED, val);\n\tpsy_do_property(battery->pdata->fuelgauge_name, set,\n\t\tPOWER_SUPPLY_PROP_CHARGING_ENABLED, val);\n\n\treturn 0;"
+fn=edit(fn,a1,r'''	charger_rc = gts4l_charge_command(battery->pdata->charger_name, chg_mode);
+	fg_rc = gts4l_charge_command(battery->pdata->fuelgauge_name, chg_mode);
+	if (charger_rc || fg_rc) {
+		dev_err(battery->dev, "charge mode %d failed: charger=%d fg=%d\n",
+			chg_mode, charger_rc, fg_rc);
+		if (chg_mode == SEC_BAT_CHG_MODE_CHARGING) {
+			WRITE_ONCE(battery->gts4l_adc_fault, true);
+			battery->charging_block = true;
+			battery->status = POWER_SUPPLY_STATUS_NOT_CHARGING;
+			gts4l_charge_command(battery->pdata->charger_name,
+					     SEC_BAT_CHG_MODE_CHARGING_OFF);
+			gts4l_charge_command(battery->pdata->fuelgauge_name,
+					     SEC_BAT_CHG_MODE_CHARGING_OFF);
+		}
+		return charger_rc ? charger_rc : fg_rc;
+	}
+	return refused ? -EAGAIN : 0;''')
+s=s[:start]+fn+s[end:]
+start=s.index("static void sec_bat_get_temperature_info(")
+a=s.index("\tcase SEC_BATTERY_THERMAL_SOURCE_ADC:",start)
+b=s.index("#if defined(CONFIG_ENG_BATTERY_CONCEPT)",a)
+s=s[:a]+r'''	case SEC_BATTERY_THERMAL_SOURCE_ADC:
+		if (!gts4l_bat_sample(battery)) {
+			if (battery->status != POWER_SUPPLY_STATUS_DISCHARGING)
+				sec_bat_set_charging_status(battery,
+					POWER_SUPPLY_STATUS_NOT_CHARGING);
+			sec_bat_set_charge(battery, SEC_BAT_CHG_MODE_CHARGING_OFF);
+			return;
+		}
+		/* Preserve the original packed charger temperature report,
+		 * without a signed-left-shift of a negative temperature. */
+		value.intval = ((u32)(u16)battery->slave_chg_temp << 16) |
+			       (u16)battery->chg_temp;
+		psy_do_property(battery->pdata->charger_name, set,
+			POWER_SUPPLY_PROP_TEMP, value);
+'''+s[b:]
+a="\tsec_bat_get_battery_info(battery);\n#if defined(CONFIG_BATTERY_CISD)"
+s=edit(s,a,r'''	sec_bat_get_battery_info(battery);
+	/* Skip all recharge, store-mode and current-selection paths when
+	 * the sample is invalid. Continue regular monitoring and reporting. */
+	if (READ_ONCE(battery->gts4l_adc_fault)) {
+		power_supply_changed(battery->psy_bat);
+		goto skip_monitor;
+	}
+#if defined(CONFIG_BATTERY_CISD)''')
+s=edit(s,"\tmutex_init(&battery->adclock);","\tmutex_init(&battery->adclock);\n\tmutex_init(&battery->gts4l_temp_lock);")
+p.write_text(s)
+# Explicitly inventory legacy sysfs and direct charging commands for the
+# next review, including paths outside the main battery driver.
+rows=[]
+for path in base.rglob("*.c"):
+    for i,line in enumerate(path.read_text(errors="replace").splitlines(),1):
+        if re.search(r"POWER_SUPPLY_PROP_CHARGING_ENABLED|sec_bat_get_value_by_adc\(",line):
+            rows.append(f"{path.relative_to(root)}:{i}: {line.strip()}")
+(dest/"m14c-charge-and-adc-callers.txt").write_text("\n".join(rows)+"\n")
+print("M14c raw IIO success corrected; invalid thermistor sample interlock and charging command error handling installed")
+PY
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
 config SEC_GTS4LWIFI_PROJECT
@@ -2374,7 +2583,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14b"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14c"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -3250,6 +3459,9 @@ EOF
 cat > "$dest/M14B-BOOT-GATE.txt" <<'EOF'
 NOT FLASHABLE. M14b adds a PM8998-specific raw-only IIO provider with original HC register sequence, raw code validity, bounded polling, hold/disable cleanup and explicit reference pair checks. Trial DTBs map four original Samsung thermistors only; no processed temperature or voltage scaling, no invented channels. The explicit reference check and polling instead of IRQ are deliberate trial choices and need real hardware validation. Legacy VADC users, ADC-TM, calibration compatibility, charging fault propagation, warm-reset/PM behavior and thermal protection remain unvalidated. Do not boot or charge with this trial.
 EOF
+cat > "$dest/M14C-BOOT-GATE.txt" <<'EOF'
+NOT FLASHABLE. M14c corrects positive IIO_VAL_INT success handling, rejects unsupported processed voltage paths, corrects false-success ADC temperature errors, validates sample count and physical table boundaries, and requires a complete four-sensor sample before normal charge enables. Trial latch persists until reboot; invalid readings do not overwrite reported temperatures as a group. Main battery monitor skips recharge/current selection after a fault; normal charging command propagates supply errors and attempts charging off on enable failure. Legacy direct charger controls, initial charger hardware state, concurrency across power_supply callbacks, sysfs status reporting, PM suspend/polling, ADC-TM and actual fail-safe shutdown are NOT validated. No claim of physical charging safety; do not boot this trial. Original DT charging policy untouched.
+EOF
 # Refresh source manifest to include the actual activated DTS files.
 git add -A
 git diff --cached --stat > "$dest/source-diff-stat.txt"
@@ -3359,5 +3571,5 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M14b.
+# No AK3 installer or boot image is produced at M14c.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
