@@ -943,27 +943,23 @@ static int mdss_mdp_put_img(struct mdss_mdp_img_data *data, bool rotator,
 	} else if (!IS_ERR_OR_NULL(data->srcp_dma_buf)) {
 		pr_debug("ion hdl=%pK buf=0x%pa\n", data->srcp_dma_buf,
 							&data->addr);
-		if (!iclient) {
-			pr_err("invalid ion client\n");
-			return -ENOMEM;
-		} else {
-			if (data->mapped) {
-				domain = mdss_smmu_get_domain_type(data->flags,
-					rotator);
-				mdss_smmu_unmap_dma_buf(data->srcp_table,
-							domain, dir,
-							data->srcp_dma_buf);
-				data->mapped = false;
-			}
-			if (!data->skip_detach) {
-				dma_buf_unmap_attachment(data->srcp_attachment,
-					data->srcp_table,
-					mdss_smmu_dma_data_direction(dir));
-				dma_buf_detach(data->srcp_dma_buf,
-						data->srcp_attachment);
-				dma_buf_put(data->srcp_dma_buf);
-				data->srcp_dma_buf = NULL;
-			}
+		/* DMA-BUF imports own their attachment independently of ION.
+		 * Do not abandon their reference when the ION client is absent.
+		 */
+		if (data->mapped) {
+			domain = mdss_smmu_get_domain_type(data->flags, rotator);
+			mdss_smmu_unmap_dma_buf(data->srcp_table, domain, dir,
+				data->srcp_dma_buf);
+			data->mapped = false;
+		}
+		if (!data->skip_detach) {
+			dma_buf_unmap_attachment(data->srcp_attachment,
+				data->srcp_table, mdss_smmu_dma_data_direction(dir));
+			dma_buf_detach(data->srcp_dma_buf, data->srcp_attachment);
+			dma_buf_put(data->srcp_dma_buf);
+			data->srcp_dma_buf = NULL;
+			data->srcp_attachment = NULL;
+			data->srcp_table = NULL;
 		}
 	} else if ((data->flags & MDP_SECURE_DISPLAY_OVERLAY_SESSION) ||
 			(data->flags & MDP_SECURE_CAMERA_OVERLAY_SESSION)) {
@@ -1123,6 +1119,9 @@ err_detach:
 	dma_buf_detach(data->srcp_dma_buf, data->srcp_attachment);
 err_put:
 	dma_buf_put(data->srcp_dma_buf);
+	data->srcp_dma_buf = NULL;
+	data->srcp_attachment = NULL;
+	data->srcp_table = NULL;
 done:
 	return ret;
 }
