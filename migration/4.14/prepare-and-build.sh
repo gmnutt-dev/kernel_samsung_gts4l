@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M13a\nstatus=LNBB2 audio clock integration and external display PLL audit trial, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M13b\nstatus=MSM8998 DisplayPort PLL CCF hardware port trial, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -1464,6 +1464,282 @@ common={k for k in a.keys() & b.keys() if k.startswith("TXn_")}
 assert len(common)>=20 and all(a[k]==b[k] for k in common)
 print("M13a DP lane offsets and",len(common),"shared TX register definitions verified; provider errors propagated")
 PY
+# M13b: port the actual MSM8998 DP register programming, not the
+# incompatible newer 10nm PHY. Keep the original PHY-relative TX offsets.
+python3 - "$donor" "$samsung" "$dest" <<'PY'
+from pathlib import Path
+import sys,re,csv
+root,old,dest=map(Path,sys.argv[1:])
+legacy=old/"drivers/clk/msm/mdss"
+native=root/"drivers/clk/qcom/mdss"
+hdr=(legacy/"mdss-dp-pll-8998.h").read_text()
+util=(legacy/"mdss-dp-pll-8998-util.c").read_text()
+other=(native/"mdss-dp-pll-10nm-util.c").read_text()
+def defs(s):return {k:int(v,16) for k,v in re.findall(r"^#define\s+(\w+)\s+(0x[0-9a-fA-F]+)\b",s,re.M)}
+a,b=defs(hdr),defs(other+(native/"mdss-dp-pll-10nm.h").read_text())
+diff=[(k,a[k],b[k]) for k in sorted(a.keys()&b.keys()) if a[k]!=b[k]]
+assert len(diff)==19 and all(k.startswith("DP_PHY_") for k,_,_ in diff)
+with (dest/"m13b-dp-phy-register-differences.tsv").open("w") as f:
+    w=csv.writer(f,delimiter="\t",lineterminator="\n");w.writerow(["register","samsung_offset","donor_offset"])
+    w.writerows((k,hex(v),hex(n)) for k,v,n in diff)
+# Keep copyright and the entire original register definition block.
+# Remove obsolete msm-clk declarations; use private static CCF adapters.
+cut=hdr.index("int dp_vco_set_rate(")
+(native/"gts4l-dp-8998-regs.h").write_text(hdr[:cut]+"\n#endif /* __MDSS_DP_PLL_8998_H */\n")
+def between(a,b):
+    assert util.count(a)==1 and util.count(b)==1,(a,b)
+    return util[util.index(a):util.index(b)]
+# Preserve the exact register sequences from the pinned Samsung source.
+program=between("int dp_config_vco_rate(", "static bool dp_pll_lock_status(")
+program=program.replace("int dp_config_vco_rate(","static int gts4l_dp_config_vco_rate(",1)
+power=between("static int dp_pll_enable(", "int dp_vco_prepare(")
+power=power.replace("struct clk *c)","struct clk_hw *hw)").replace("mdss_dp_to_vco_clk(c)","to_dp_vco_hw(hw)")
+power=power.replace("dp_pll_enable(","gts4l_dp_enable(").replace("dp_pll_disable(","gts4l_dp_disable(")
+assert "struct clk *c" not in power and "mdss_dp_to_vco_clk" not in power
+# Original divider hardware programming, adapted to the CCF resource object.
+link=between("int link2xclk_divsel_set_div(", "int link2xclk_divsel_get_div(")
+link=link.replace("int link2xclk_divsel_set_div(struct div_clk *clk, int div)","static int gts4l_dp_link_config(struct mdss_pll_resources *dp_res)")
+link=link.replace("\tstruct mdss_pll_resources *dp_res = clk->priv;","").replace("__func__, div, link2xclk_div_tx0","__func__, 5, link2xclk_div_tx0")
+assert "clk->priv" not in link
+# Keep the original VCO rate readback logic, but translate the API.
+readback=between("unsigned long dp_vco_get_rate(", "long dp_vco_round_rate(")
+readback=readback.replace("unsigned long dp_vco_get_rate(struct clk *c)","static unsigned long gts4l_dp_recalc(struct clk_hw *hw, unsigned long parent_rate)").replace("mdss_dp_to_vco_clk(c)","to_dp_vco_hw(hw)")
+readback=readback.replace("DEV_ERR(","pr_err(").replace("return rc;","return vco->rate;")
+readback=readback.replace("return (unsigned long)vco_rate;","vco->rate = vco_rate;\n\treturn (unsigned long)vco_rate;")
+copyright=util[:util.index("#define pr_fmt")]
+adapter=r'''
+static int gts4l_dp_set_rate(struct clk_hw *hw, unsigned long rate,
+                            unsigned long parent_rate)
+{
+	struct dp_pll_vco_clk *vco = to_dp_vco_hw(hw);
+	struct mdss_pll_resources *res = vco->priv;
+	int rc;
+	if (rate != 1620000 && rate != 2700000 && rate != 5400000)
+		return -EINVAL;
+	rc = mdss_pll_resource_enable(res, true);
+	if (rc)
+		return rc;
+	rc = gts4l_dp_config_vco_rate(vco, rate);
+	if (!rc) {
+		vco->rate = rate;
+		res->vco_cached_rate = rate;
+	}
+	mdss_pll_resource_enable(res, false);
+	return rc;
+}
+static long gts4l_dp_round(struct clk_hw *hw, unsigned long rate,
+                           unsigned long *parent_rate)
+{
+	return rate <= 1620000 ? 1620000 :
+	       rate <= 2700000 ? 2700000 : 5400000;
+}
+static int gts4l_dp_prepare(struct clk_hw *hw)
+{
+	struct dp_pll_vco_clk *vco = to_dp_vco_hw(hw);
+	struct mdss_pll_resources *res = vco->priv;
+	int rc;
+	rc = mdss_pll_resource_enable(res, true);
+	if (rc)
+		return rc;
+	if (!vco->rate)
+		vco->rate = 1620000;
+	rc = gts4l_dp_config_vco_rate(vco, vco->rate);
+	if (!rc)
+		rc = gts4l_dp_enable(hw);
+	if (rc)
+		gts4l_dp_disable(hw);
+	mdss_pll_resource_enable(res, false);
+	return rc;
+}
+static void gts4l_dp_unprepare(struct clk_hw *hw)
+{
+	struct dp_pll_vco_clk *vco = to_dp_vco_hw(hw);
+	struct mdss_pll_resources *res = vco->priv;
+	if (mdss_pll_resource_enable(res, true))
+		return;
+	gts4l_dp_disable(hw);
+	res->handoff_resources = false;
+	res->pll_on = false;
+	mdss_pll_resource_enable(res, false);
+}
+static const struct clk_ops gts4l_dp_vco_ops = {
+	.recalc_rate = gts4l_dp_recalc,
+	.round_rate = gts4l_dp_round,
+	.set_rate = gts4l_dp_set_rate,
+	.prepare = gts4l_dp_prepare,
+	.unprepare = gts4l_dp_unprepare,
+};
+static struct dp_pll_vco_clk gts4l_dp_vco = {
+	.min_rate = 1620000, .max_rate = 5400000,
+	.hw.init = &(struct clk_init_data) {
+		.name = "gts4l_dp_vco_clk",
+		.ops = &gts4l_dp_vco_ops,
+		.flags = CLK_GET_RATE_NOCACHE,
+	},
+};
+static int gts4l_link_prepare(struct clk_hw *hw)
+{
+	return gts4l_dp_link_config(gts4l_dp_vco.priv);
+}
+static unsigned long gts4l_link_recalc(struct clk_hw *hw, unsigned long rate)
+{
+	return rate / 5;
+}
+static long gts4l_link_round(struct clk_hw *hw, unsigned long rate,
+                             unsigned long *parent_rate)
+{
+	long rounded = clk_hw_round_rate(clk_hw_get_parent(hw), rate * 5);
+	if (rounded < 0)
+		return rounded;
+	*parent_rate = rounded;
+	return rounded / 5;
+}
+static int gts4l_link_set_rate(struct clk_hw *hw, unsigned long rate,
+                               unsigned long parent_rate)
+{
+	if (rate != parent_rate / 5)
+		return -EINVAL;
+	return gts4l_dp_link_config(gts4l_dp_vco.priv);
+}
+static const struct clk_ops gts4l_link_ops = {
+	.prepare = gts4l_link_prepare,
+	.recalc_rate = gts4l_link_recalc,
+	.round_rate = gts4l_link_round,
+	.set_rate = gts4l_link_set_rate,
+};
+static struct clk_hw gts4l_link = {
+	.init = &(struct clk_init_data) {
+		.name = "dp_link_2x_clk_divsel_five",
+		.ops = &gts4l_link_ops,
+		.parent_names = (const char *[]){"gts4l_dp_vco_clk"},
+		.num_parents = 1,
+		.flags = CLK_SET_RATE_PARENT | CLK_GET_RATE_NOCACHE,
+	},
+};
+#define GTS4L_DP_DIV(_var, _name, _div) \
+static struct clk_fixed_factor _var = { \
+	.mult = 1, .div = _div, \
+	.hw.init = &(struct clk_init_data) { \
+		.name = _name, .ops = &clk_fixed_factor_ops, \
+		.parent_names = (const char *[]){"gts4l_dp_vco_clk"}, \
+		.num_parents = 1, .flags = CLK_GET_RATE_NOCACHE, \
+	}, \
+}
+GTS4L_DP_DIV(gts4l_div2, "gts4l_dp_div2", 2);
+GTS4L_DP_DIV(gts4l_div4, "gts4l_dp_div4", 4);
+static u8 gts4l_pixel_get_parent(struct clk_hw *hw)
+{
+	struct mdss_pll_resources *res = gts4l_dp_vco.priv;
+	u32 v;
+	if (mdss_pll_resource_enable(res, true))
+		return 0;
+	v = MDSS_PLL_REG_R(res->phy_base, DP_PHY_VCO_DIV) & 3;
+	mdss_pll_resource_enable(res, false);
+	return v == 2 ? 1 : 0;
+}
+static int gts4l_pixel_set_parent(struct clk_hw *hw, u8 index)
+{
+	struct mdss_pll_resources *res = gts4l_dp_vco.priv;
+	u32 v;
+	int rc;
+	if (index > 1)
+		return -EINVAL;
+	rc = mdss_pll_resource_enable(res, true);
+	if (rc)
+		return rc;
+	v = MDSS_PLL_REG_R(res->phy_base, DP_PHY_VCO_DIV);
+	v = (v & ~3U) | (index ? 2 : 1);
+	MDSS_PLL_REG_W(res->phy_base, DP_PHY_VCO_DIV, v);
+	wmb();
+	mdss_pll_resource_enable(res, false);
+	return 0;
+}
+static const struct clk_ops gts4l_pixel_ops = {
+	.get_parent = gts4l_pixel_get_parent,
+	.set_parent = gts4l_pixel_set_parent,
+	.determine_rate = __clk_mux_determine_rate_closest,
+};
+static struct clk_hw gts4l_pixel = {
+	.init = &(struct clk_init_data) {
+		.name = "dp_vco_divided_clk_src_mux",
+		.ops = &gts4l_pixel_ops,
+		.parent_names = (const char *[]){"gts4l_dp_div2", "gts4l_dp_div4"},
+		.num_parents = 2,
+		.flags = CLK_GET_RATE_NOCACHE | CLK_SET_RATE_NO_REPARENT,
+	},
+};
+static struct clk_hw *gts4l_dp_get(struct of_phandle_args *spec, void *data)
+{
+	if (spec->args_count != 1)
+		return ERR_PTR(-EINVAL);
+	switch (spec->args[0]) {
+	case 0xcfe3f5dd: return &gts4l_link;
+	case 0xb5cfc6a8: return &gts4l_div2.hw;
+	case 0xe0da19c0: return &gts4l_div4.hw;
+	case 0x3f8197c2: return &gts4l_pixel;
+	default: return ERR_PTR(-ENOENT);
+	}
+}
+int gts4l_dp_clock_register(struct platform_device *pdev,
+                            struct mdss_pll_resources *res)
+{
+	struct clk_hw *clocks[] = {&gts4l_dp_vco.hw, &gts4l_link,
+		&gts4l_div2.hw, &gts4l_div4.hw, &gts4l_pixel};
+	int i, rc;
+	if (!res || !res->pll_base || !res->phy_base)
+		return -EINVAL;
+	gts4l_dp_vco.priv = res;
+	for (i = 0; i < ARRAY_SIZE(clocks); i++) {
+		rc = devm_clk_hw_register(&pdev->dev, clocks[i]);
+		if (rc)
+			return rc;
+	}
+	return devm_of_clk_add_hw_provider(&pdev->dev, gts4l_dp_get, res);
+}
+'''
+includes="""
+#include <linux/kernel.h>
+#include <linux/err.h>
+#include <linux/clk.h>
+#include <linux/clk-provider.h>
+#include <linux/iopoll.h>
+#include <linux/delay.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/usb/usbpd.h>
+#include "mdss-pll.h"
+#include "mdss-dp-pll.h"
+#include "gts4l-dp-8998-regs.h"
+"""
+out=copyright+includes+program+power+link+readback+adapter
+assert not re.search(r"\b(?:DEV_DBG|DEV_ERR|mdss_dp_to_vco_clk|struct div_clk|enum handoff)\b",out)
+(native/"gts4l-dp-8998.c").write_text(out)
+mk=native/"Makefile"
+mk.write_text(mk.read_text()+"\nobj-$(CONFIG_QCOM_MDSS_PLL) += gts4l-dp-8998.o\n")
+def edit(p,a,b):
+    s=p.read_text();assert s.count(a)==1,(p,a,s.count(a));p.write_text(s.replace(a,b))
+edit(native/"mdss-pll.h","\tMDSS_DP_PLL_10NM,","\tMDSS_DP_PLL_10NM,\n\tMDSS_DP_PLL_GTS4L_8998,")
+edit(native/"mdss-dp-pll.h","int dp_pll_clock_register_14nm(","int gts4l_dp_clock_register(struct platform_device *pdev,\n\t\t\t\tstruct mdss_pll_resources *res);\n\nint dp_pll_clock_register_14nm(")
+p=native/"mdss-pll.c"
+edit(p,'\telse if (!strcmp(compatible_stream, "qcom,mdss_dp_pll_7nm"))',
+       '\telse if (!strcmp(compatible_stream, "samsung,gts4l-mdss-dp-pll-8998"))\n\t\tpll_res->pll_interface_type = MDSS_DP_PLL_GTS4L_8998;\n\telse if (!strcmp(compatible_stream, "qcom,mdss_dp_pll_7nm"))')
+edit(p,"\tcase MDSS_DP_PLL_10NM:","\tcase MDSS_DP_PLL_GTS4L_8998:\n\t\trc = gts4l_dp_clock_register(pdev, pll_res);\n\t\tbreak;\n\tcase MDSS_DP_PLL_10NM:")
+edit(p,'\t{.compatible = "qcom,mdss_dp_pll_10nm"},','\t{.compatible = "samsung,gts4l-mdss-dp-pll-8998"},\n\t{.compatible = "qcom,mdss_dp_pll_10nm"},')
+p=root/"drivers/clk/qcom/mmcc-msm8998.c"
+edit(p,'\t"dp_link_clk_divsel_ten",','''#ifdef CONFIG_SEC_GTS4LWIFI_PROJECT
+	"dp_link_2x_clk_divsel_five",
+#else
+	"dp_link_clk_divsel_ten",
+#endif''')
+# Existing DP pixel RCG has no freq table, so generic table-based ops
+# are inappropriate. Use the donor's own DP fractional-clock operations.
+a=p.read_text();i=a.index("static struct clk_rcg2 dp_pixel_clk_src = {");j=a.index("\n};",i);part=a[i:j];assert part.count("&clk_rcg2_ops")==1
+p.write_text(a[:i]+part.replace("&clk_rcg2_ops","&clk_dp_ops")+a[j:])
+# Verify legacy /5 -> existing /2 link and 5/16 crypto arithmetic.
+for lane,link_rate,crypto in [(1620000,162000,101250),(2700000,270000,168750),(5400000,540000,337500)]:
+    assert lane//5//2==link_rate and lane//5*5//16==crypto
+print("M13b original MSM8998 DP register programming ported; 19 PHY offsets differ; /5 link and crypto arithmetic verified")
+PY
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
 config SEC_GTS4LWIFI_PROJECT
@@ -1597,7 +1873,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m13a"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m13b"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -2266,6 +2542,37 @@ for dtb in sorted(dest.glob("*.dtb")):
         subprocess.run(["dtc","-I","dts","-O","dtb","-o",str(dtb),str(target)],stderr=err,check=True)
     assert parse(dtb)==final13,(dtb,"M13a DT roundtrip changed properties")
     print("M13a",dtb.name,"LNBB2 audio CCF wrapper activated; references",len(refs13),"DP and HDMI audit retained")
+    # Keep all original DP resources and hashed consumer references.
+    # Only the compatible selects the new silicon-specific CCF adapter.
+    dph=cells(final13[dp]["phandle"])[0]
+    dpmaps={0xcfe3f5dd:"link-div5",0xb5cfc6a8:"pixel-div2",0xe0da19c0:"pixel-div4",0x3f8197c2:"pixel-mux"}
+    refsdp=[]
+    for path,props in final13.items():
+        for prop in ("clocks","assigned-clocks","assigned-clock-parents"):
+            if prop not in props:continue
+            aa=cells(props[prop]);i=0
+            while i<len(aa):
+                h=aa[i];i+=1
+                if not h:continue
+                width=cells(final13[hh[h]]["#clock-cells"])[0]
+                assert i+width<=len(aa),(dtb,path,prop)
+                if h==dph:
+                    assert width==1 and aa[i] in dpmaps,(dtb,path,prop,aa[i])
+                    refsdp.append((path,prop,hex(aa[i]),dpmaps[aa[i]],active12(path)))
+                i+=width
+    assert set(x[3] for x in refsdp)==set(dpmaps.values()),(dtb,refsdp)
+    put(dp,"compatible","samsung,gts4l-mdss-dp-pll-8998",typ="s")
+    final13b=parse(dtb)
+    assert all(final13b[p]==v for p,v in final13.items() if p!=dp)
+    assert {k:v for k,v in final13b[dp].items() if k!="compatible"}=={k:v for k,v in final13[dp].items() if k!="compatible"}
+    with (dest/(dtb.stem+".m13b-dp-references.tsv")).open("w") as f:
+        w=csv.writer(f,delimiter="\t",lineterminator="\n")
+        w.writerow(["consumer","property","original_hash","native_clock","active"]);w.writerows(refsdp)
+    with (dest/(dtb.stem+".m13b.dtc.log")).open("w") as err:
+        subprocess.run(["dtc","-I","dtb","-O","dts","-o",str(target),str(dtb)],stderr=err,check=True)
+        subprocess.run(["dtc","-I","dts","-O","dtb","-o",str(dtb),str(target)],stderr=err,check=True)
+    assert parse(dtb)==final13b,(dtb,"M13b DT roundtrip changed properties")
+    print("M13b",dtb.name,"MSM8998 DP provider activated;",len(refsdp),"references; original PHY resources retained")
     print("M11",dtb.name,"redirects",len(m11changes),"unmapped activated-provider references",len(m11unmapped),"active",sum(x[3].startswith("ACTIVE") for x in m11unmapped))
 
     report.extend((dtb.name,*x) for x in changes)
@@ -2291,6 +2598,9 @@ NOT FLASHABLE. Full GFXCC trial uses Samsung's source GX+MX and independent PLL 
 EOF
 cat > "$dest/M13A-BOOT-GATE.txt" <<'EOF'
 NOT FLASHABLE. M13a integrates only the board-specific LNBB2 audio wrapper using native CCF and the existing RPM LNBB2 parent; original consumer phandle/hash is unchanged. DP native provider registration errors now propagate. DP /5 versus /10, MMCC parent names, PHY subregions and rate/power sequencing require reconciliation before activation. HDMI requires the real MSM8998 PLL implementation. Battery/thermal and Android runtime remain unverified.
+EOF
+cat > "$dest/M13B-BOOT-GATE.txt" <<'EOF'
+NOT FLASHABLE. M13b ports original Samsung MSM8998 DP register programming and PHY-relative lane offsets into a CCF provider. Native /5 link and /2,/4 pixel clocks retain legacy hashes. The MMCC DP pixel clock uses donor DP-specific operations instead of generic table-based ops. No unsupported 8.1 Gbps mode. All original DP resources and supply references retained. DP PLL resource lifetime, CCF handoff, pixel fractional rate and physical link training remain unvalidated. HDMI still lacks its real provider. Battery/thermal and Android runtime remain blockers.
 EOF
 # Refresh source manifest to include the actual activated DTS files.
 git add -A
@@ -2357,5 +2667,5 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M13a.
+# No AK3 installer or boot image is produced at M13b.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
