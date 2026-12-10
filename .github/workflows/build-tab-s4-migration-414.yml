@@ -1,0 +1,46 @@
+name: SM-T830 Linux 4.14 migration (M0)
+on:
+  push:
+    branches:
+      - experiment/migration-4.14-msm8998
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: tab-s4-kernel-build
+  cancel-in-progress: false
+jobs:
+  migration:
+    runs-on: [self-hosted, linux, x64, kernel-build, arm64, tab-s4]
+    timeout-minutes: 120
+    env:
+      TOOLCHAIN: /opt/toolchains/gcc-linaro-6.5.0-2018.12-x86_64_aarch64-linux-gnu
+      ARTIFACT_ROOT: /build/ramdisk/kernel_samsung_gts4l/artifacts
+    steps:
+      - name: Check out migration tooling only
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          sparse-checkout: migration/4.14
+          persist-credentials: false
+      - name: Prepare and compile Samsung 4.14 integration trial
+        shell: bash
+        run: |
+          set -euo pipefail
+          dest="$ARTIFACT_ROOT/migration414-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir -p "$dest"
+          test "$(findmnt -n -o FSTYPE -T "$dest")" = tmpfs
+          test "$(findmnt -n -o FSTYPE -T "$RUNNER_TEMP")" = tmpfs
+          printf 'M0 compilation trial only. NOT A FLASHABLE KERNEL.\n' > "$dest/DO-NOT-FLASH.txt"
+          bash -n migration/4.14/prepare-and-build.sh
+          bash migration/4.14/prepare-and-build.sh "$dest" 2>&1 | tee "$dest/build.log"
+      - name: Publish migration diagnostics even if compilation fails
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: SM-T830-4.14-M0-NOT-FLASHABLE-${{ github.run_number }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.ARTIFACT_ROOT }}/migration414-${{ github.run_id }}-${{ github.run_attempt }}/
+          if-no-files-found: warn
+          compression-level: 1
+          retention-days: 7
