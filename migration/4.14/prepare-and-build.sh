@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M13c\nstatus=MSM8998 HDMI PLL CCF hardware port trial, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M13c.1\nstatus=HDMI integration build diagnostic correction trial, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -1880,6 +1880,27 @@ edit(p,"\tcase MDSS_HDMI_PLL_28LPM:","\tcase MDSS_HDMI_PLL_GTS4L_8998:\n\t\trc =
 edit(p,'\t{.compatible = "qcom,mdss_hdmi_pll_28lpm"},','\t{.compatible = "samsung,gts4l-mdss-hdmi-pll-8998"},\n\t{.compatible = "qcom,mdss_hdmi_pll_28lpm"},')
 print("M13c Samsung HDMI 8998 PLL CCF port, original 3.3 programming variant, 25-600 MHz limits")
 PY
+# M13c.1: resolve actual build-log errors and obtain precise section
+# mismatch details without turning on the debug config or changing inlining.
+python3 - "$donor" <<'PY'
+from pathlib import Path
+import sys
+root=Path(sys.argv[1])
+p=root/"arch/arm64/boot/Makefile"
+s=p.read_text()
+a=r'DTB_OBJS := $(shell find $(obj)/dts/ -name \*.dtb)'
+b=r'DTB_OBJS := $(if $(wildcard $(obj)/dts/),$(shell find $(obj)/dts/ -name \*.dtb))'
+assert s.count(a)==1,(p,a)
+p.write_text(s.replace(a,b))
+# modpost already checks sections; -S hides details. Remove just that
+# conditional argument, retaining all other modpost flags and checks.
+p=root/"scripts/Makefile.modpost"
+s=p.read_text()
+a=' $(if $(CONFIG_DEBUG_SECTION_MISMATCH),,-S)      '+chr(92)+'\n'
+assert s.count(a)==1,(p,a)
+p.write_text(s.replace(a,""))
+print("M13c.1 guarded optional Kbuild DTB scan; full modpost section diagnostics enabled")
+PY
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
 config SEC_GTS4LWIFI_PROJECT
@@ -2013,7 +2034,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m13c"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m13c1"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -2790,6 +2811,9 @@ EOF
 cat > "$dest/M13C-BOOT-GATE.txt" <<'EOF'
 NOT FLASHABLE. M13c ports original MSM8998 HDMI PLL arithmetic and register programming into CCF using Samsung's original 3.3 PHY programming variant (not a regulator-voltage setting). Retains original 25-600 MHz rate bounds, GDSC and 1.2/1.8 V supplies, MMIO and consumer hash. Invalid divider selection returns an error instead of arbitrary fallback. Atomic updates restricted to fractional-only changes. Original hardware rate readback was not implemented and no bootloader handoff state is fabricated. Physical HDMI/DP link operation, MMCC clock probe ordering, regulator lifetime, battery/thermal and Android ABI remain unverified.
 EOF
+cat > "$dest/M13C1-BOOT-GATE.txt" <<'EOF'
+NOT FLASHABLE. M13c compiled successfully but emitted a missing Kbuild DTB output directory error, legacy extract-ikconfig broken pipe and one modpost section mismatch summary. M13c.1 guards the optional Kbuild scan, independently validates the compressed embedded config and enables full modpost diagnostics without enabling CONFIG_DEBUG_SECTION_MISMATCH or changing compiler inlining. Section mismatch is not suppressed or assumed harmless; inspect m13c1-section-mismatches.txt before subsequent integration. No HDMI, DP, GPU, or power-driver changes.
+EOF
 # Refresh source manifest to include the actual activated DTS files.
 git add -A
 git diff --cached --stat > "$dest/source-diff-stat.txt"
@@ -2803,6 +2827,15 @@ set +e
 make O="$out" HOSTCC="gcc -fcommon" -k -j"$jobs" Image.gz 2>&1 | tee "$dest/compile.log"
 build_rc=${PIPESTATUS[0]}
 set -e
+# Keep exact source/target section mismatch diagnostics, not just a count.
+python3 - "$dest/compile.log" "$dest/m13c1-section-mismatches.txt" <<'PY'
+from pathlib import Path
+import sys
+lines=Path(sys.argv[1]).read_text(errors="replace").splitlines()
+hits=[i for i,line in enumerate(lines) if "section mismatch" in line.lower() or "section mismatches" in line.lower()]
+indices=sorted({j for i in hits for j in range(max(0,i-1),min(len(lines),i+10))})
+Path(sys.argv[2]).write_text("\n".join(lines[j] for j in indices)+"\n" if indices else "No section mismatch diagnostics reported.\n")
+PY
 if (( build_rc != 0 )); then
     python3 - "$dest/compile.log" "$dest/unresolved-symbols.txt" <<'PY'
 import re,sys
@@ -2823,7 +2856,25 @@ fi
 "${CROSS_COMPILE}readelf" -h "$out/vmlinux" > "$dest/m7-elf-header.txt"
 "${CROSS_COMPILE}nm" --defined-only "$out/vmlinux" > "$dest/m7-linked-symbols.txt"
 cp "$out/System.map" "$dest/System.map"
-"$donor/scripts/extract-ikconfig" "$out/arch/arm64/boot/Image.gz" > "$dest/m7-embedded.config"
+# Extract the embedded gzip stream directly, with CRC/EOF and both
+# kernel magic markers verified. The old tail|zcat script emitted EPIPE
+# when zcat stopped reading after the embedded member.
+python3 - "$out/arch/arm64/boot/Image.gz" "$dest/m7-embedded.config" <<'PY'
+from pathlib import Path
+import gzip,sys,zlib
+image=Path(sys.argv[1])
+raw=gzip.decompress(image.read_bytes())
+marker=b"IKCFG_ST\x1f\x8b\x08"
+assert raw.count(marker)==1,("embedded config start marker count",raw.count(marker))
+start=raw.index(marker)+8
+decoder=zlib.decompressobj(16+zlib.MAX_WBITS)
+config=decoder.decompress(raw[start:])+decoder.flush()
+assert decoder.eof,"truncated embedded config gzip stream"
+assert decoder.unused_data.startswith(b"IKCFG_ED"),"missing embedded config end marker"
+assert config.startswith(b"#"),"unexpected embedded config format"
+Path(sys.argv[2]).write_bytes(config)
+print("M13c.1 embedded config gzip CRC, stream end and both markers verified")
+PY
 cmp "$out/.config" "$dest/m7-embedded.config"
 # Kbuild may rewrite .config during compiler checks. Publish the effective
 # configuration only after linking and verify the actual artifact bytes.
@@ -2855,5 +2906,5 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M13c.
+# No AK3 installer or boot image is produced at M13c.1.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
