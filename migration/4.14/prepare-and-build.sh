@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M14d3a\nstatus=Native PMIC alarm and die temperature integration trial, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M14d3b1\nstatus=ADC-TM thermal measurement and original hardware protocol audit, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -4236,6 +4236,210 @@ print("M14d3a native PMIC alarm trial generated; original threshold and clock pr
 PY
 cc -Wall -Wextra -Werror -I"$donor/drivers/thermal" "$dest/m14d3a-pmic-policy-test.c" -o "$dest/m14d3a-pmic-policy-test"
 "$dest/m14d3a-pmic-policy-test" | tee "$dest/m14d3a-pmic-policy-test.log"
+# M14d3b1: native measurement path for three original ADC-TM thermal
+# channels. No threshold register writes, fabricated trip points or IRQ claims.
+python3 - "$donor" "$samsung" "$dest" <<'PY'
+from pathlib import Path
+import sys,re
+root,old,dest=map(Path,sys.argv[1:])
+legacy=(old/"drivers/thermal/qpnp-adc-tm.c").read_text()
+common=(old/"drivers/hwmon/qpnp-adc-common.c").read_text()
+for k,v in {"QPNP_BTM_HC_STATUS1":0x08,"QPNP_BTM_HC_STATUS_LOW":0x0a,"QPNP_BTM_HC_STATUS_HIGH":0x0b,"QPNP_BTM_HC_ADC_DIG_PARAM":0x42,"QPNP_BTM_HC_FAST_AVG_CTL":0x43,"QPNP_BTM_EN_CTL1":0x46,"QPNP_BTM_CONV_REQ":0x47,"QPNP_BTM_MEAS_INTERVAL_CTL":0x50,"QPNP_BTM_MEAS_INTERVAL_CTL2":0x51}.items():
+    assert re.search(r"^#define\s+"+k+r"\s+"+hex(v)+r"\b",legacy,re.M|re.I),(k,v)
+for k,v in {"ADC_CH_SEL_CTL":0x60,"LOW_THR0":0x61,"LOW_THR1":0x62,"HIGH_THR0":0x63,"HIGH_THR1":0x64,"MEAS_INTERVAL_CTL":0x65,"CTL":0x66,"EN":0x67}.items():
+    assert re.search(r"^#define\s+QPNP_BTM_Mn_"+k+r"\(n\)\s+\(\(n \* 8\) \+ "+hex(v)+r"\)",legacy,re.M|re.I),(k,v)
+m=re.search(r"static const struct qpnp_vadc_map_pt adcmap_100k_104ef_104fb_1875_vref\[\] = \{(.*?)\n\};",common,re.S)
+assert m
+table=[(int(x),int(y)) for x,y in re.findall(r"\{\s*(\d+),\s*(-?\d+)\s*\}",m[1])]
+assert len(table)==34 and [y for x,y in table]==list(range(-40,126,5))
+assert all(a[0]>b[0] for a,b in zip(table,table[1:]))
+for name in ("qpnp_adc_scale_therm_pu2","qpnp_adc_tdkntcg_therm","qpnp_adc_tm_scale_voltage_therm_pu2","qpnp_adc_tm_scale_therm_voltage_pu2"):
+    f=re.search(r"int32_t "+name+r"\(.*?\n\}",common,re.S)
+    assert f and "adcmap_100k_104ef_104fb_1875_vref" in f[0],name
+thermal=root/"drivers/thermal"
+header=common[:common.index("#include")]
+# Retain upstream notice from the source containing the original table.
+(thermal/"gts4l-adc-tm-policy.h").write_text(header+r'''
+#ifndef GTS4L_ADC_TM_POLICY_H
+#define GTS4L_ADC_TM_POLICY_H
+struct gts4l_tm_point { int mv, c; };
+static const struct gts4l_tm_point gts4l_tm_table[] = {
+'''+''.join("\t{%d, %d},\n"%t for t in table)+r'''};
+#define GTS4L_TM_POINTS 34
+/* Return status separately: negative physical temperatures are valid.
+ * Reject outside calibrated range rather than report a clamped value. */
+static inline int gts4l_tm_mv_to_mc(int mv, int *mc)
+{
+	int i;
+
+	if (mv > gts4l_tm_table[0].mv ||
+	    mv < gts4l_tm_table[GTS4L_TM_POINTS-1].mv)
+		return -1;
+	for (i = 1; i < GTS4L_TM_POINTS; i++) {
+		const struct gts4l_tm_point *a = &gts4l_tm_table[i-1];
+		const struct gts4l_tm_point *b = &gts4l_tm_table[i];
+
+		if (mv >= b->mv) {
+			/* Preserve original integer Celsius interpolation. */
+			*mc = (a->c + (b->c-a->c)*(mv-a->mv)/(b->mv-a->mv))*1000;
+			return 0;
+		}
+	}
+	return -1;
+}
+static inline int gts4l_tm_raw_to_mc(int raw, int *mc)
+{
+	if (raw < 0 || raw > 0x7fff)
+		return -1;
+	return gts4l_tm_mv_to_mc(raw * 1875 / 16384, mc);
+}
+#endif
+''')
+(thermal/"gts4l-adc-tm-measure.c").write_text(r'''// SPDX-License-Identifier: GPL-2.0
+/*
+ * Original PM8998 ADC-TM temperature names, native IIO measurement only.
+ * No autonomous hardware threshold monitoring in this milestone.
+ */
+#include <linux/device.h>
+#include <linux/err.h>
+#include <linux/iio/consumer.h>
+#include <linux/iio/iio.h>
+#include <linux/module.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/thermal.h>
+#include "gts4l-adc-tm-policy.h"
+
+struct gts4l_tm_sensor {
+	struct iio_channel *adc;
+	struct thermal_zone_device *zone;
+};
+struct gts4l_tm {
+	struct gts4l_tm_sensor sensor[3];
+};
+
+static int gts4l_tm_temp(struct thermal_zone_device *tz, int *temp)
+{
+	struct gts4l_tm_sensor *s = tz->devdata;
+	int raw, rc;
+
+	rc = iio_read_channel_raw(s->adc, &raw);
+	if (rc != IIO_VAL_INT)
+		return rc < 0 ? rc : -EIO;
+	if (gts4l_tm_raw_to_mc(raw, temp))
+		return -ERANGE;
+	return 0;
+}
+static struct thermal_zone_device_ops gts4l_tm_ops = {
+	.get_temp = gts4l_tm_temp,
+};
+
+static int gts4l_tm_probe(struct platform_device *pdev)
+{
+	static const char * const names[] = {"msm_therm", "quiet_therm", "xo_therm"};
+	struct device *dev = &pdev->dev;
+	struct gts4l_tm *tm;
+	int i, rc;
+	u32 base;
+
+	if (of_property_read_u32(dev->of_node, "reg", &base) || base != 0x3400 ||
+	    of_property_count_strings(dev->of_node, "io-channel-names") != 3)
+		return -EINVAL;
+	tm = devm_kzalloc(dev, sizeof(*tm), GFP_KERNEL);
+	if (!tm)
+		return -ENOMEM;
+	/* Resolve all three channels before publishing any thermal zones. */
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		tm->sensor[i].adc = devm_iio_channel_get(dev, names[i]);
+		if (IS_ERR(tm->sensor[i].adc))
+			return PTR_ERR(tm->sensor[i].adc);
+	}
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		tm->sensor[i].zone = thermal_zone_device_register(names[i],
+				0, 0, &tm->sensor[i], &gts4l_tm_ops, NULL, 0, 0);
+		if (IS_ERR(tm->sensor[i].zone)) {
+			rc = PTR_ERR(tm->sensor[i].zone);
+			goto unregister;
+		}
+	}
+	platform_set_drvdata(pdev, tm);
+	dev_info(dev, "ADC-TM thermal measurements only; hardware trips not configured\n");
+	return 0;
+unregister:
+	while (i--)
+		thermal_zone_device_unregister(tm->sensor[i].zone);
+	return rc;
+}
+static int gts4l_tm_remove(struct platform_device *pdev)
+{
+	struct gts4l_tm *tm = platform_get_drvdata(pdev);
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(tm->sensor); i++)
+		thermal_zone_device_unregister(tm->sensor[i].zone);
+	return 0;
+}
+static const struct of_device_id gts4l_tm_match[] = {
+	{ .compatible = "samsung,gts4l-adc-tm-measure" },
+	{ }
+};
+static struct platform_driver gts4l_tm_driver = {
+	.probe = gts4l_tm_probe,
+	.remove = gts4l_tm_remove,
+	.driver = {
+		.name = "gts4l-adc-tm-measure",
+		.of_match_table = gts4l_tm_match,
+		.suppress_bind_attrs = true,
+	},
+};
+module_platform_driver(gts4l_tm_driver);
+MODULE_LICENSE("GPL v2");
+''')
+p=thermal/"Makefile"
+assert "gts4l-adc-tm-measure.o" not in p.read_text()
+p.write_text(p.read_text()+"\nobj-$(CONFIG_SEC_GTS4LWIFI_PROJECT) += gts4l-adc-tm-measure.o\n")
+# Test all exact table points and every adjacent midpoint; verify
+# negative temperatures, endpoint rejection, and raw-code bounds.
+(dest/"m14d3b1-adc-tm-test.c").write_text(r'''#include <assert.h>
+#include <stdio.h>
+#include "gts4l-adc-tm-policy.h"
+int main(void)
+{
+	int i, mc, mv, expected;
+	for (i=0;i<GTS4L_TM_POINTS;i++)
+		assert(!gts4l_tm_mv_to_mc(gts4l_tm_table[i].mv,&mc) &&
+		       mc==gts4l_tm_table[i].c*1000);
+	for (i=1;i<GTS4L_TM_POINTS;i++) {
+		mv=(gts4l_tm_table[i-1].mv+gts4l_tm_table[i].mv)/2;
+		expected=(gts4l_tm_table[i-1].c+
+			5*(gts4l_tm_table[i-1].mv-mv)/
+			(gts4l_tm_table[i-1].mv-gts4l_tm_table[i].mv))*1000;
+		assert(!gts4l_tm_mv_to_mc(mv,&mc) && mc==expected);
+	}
+	assert(gts4l_tm_mv_to_mc(1832,&mc));
+	assert(gts4l_tm_mv_to_mc(45,&mc));
+	assert(gts4l_tm_raw_to_mc(-1,&mc));
+	assert(gts4l_tm_raw_to_mc(0x8000,&mc));
+	assert(gts4l_tm_raw_to_mc(0,&mc));
+	assert(!gts4l_tm_raw_to_mc(8192,&mc) && mc==25000);
+	puts("M14d3b1 ADC-TM calibration: 73/73 host cases passed");
+	return 0;
+}
+''')
+(dest/"m14d3b1-original-thermistor-table.tsv").write_text("millivolts\tcelsius\n"+"".join(f"{x}\t{y}\n" for x,y in table))
+# Find all original and native driver references without assuming ICNSS
+# implements the old VPH monitor in the donor.
+for label,base in (("samsung",old),("donor",root)):
+    rows=[]
+    for p in (base/"drivers").rglob("*.c"):
+        for i,line in enumerate(p.read_text(errors="replace").splitlines(),1):
+            if any(k in line for k in ("qpnp_get_adc_tm(","qpnp_adc_tm_channel_measure(","qpnp_adc_tm_disable_chan_meas(","qcom,icnss-adc_tm","qcom,qpnp-adc-tm-hc")):
+                rows.append(f"{p.relative_to(base)}:{i}: {line.strip()}")
+    (dest/f"m14d3b1-{label}-adc-tm-callers.txt").write_text("\n".join(rows)+"\n")
+print("M14d3b1 original ADC-TM register protocol and 34-point thermistor table audited; measurement-only driver generated")
+PY
+cc -Wall -Wextra -Werror -I"$donor/drivers/thermal" "$dest/m14d3b1-adc-tm-test.c" -o "$dest/m14d3b1-adc-tm-test"
+"$dest/m14d3b1-adc-tm-test" | tee "$dest/m14d3b1-adc-tm-test.log"
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
 config SEC_GTS4LWIFI_PROJECT
@@ -4372,7 +4576,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14d3a"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14d3b1"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -5545,6 +5749,43 @@ for dtb in sorted(dest.glob("*.dtb")):
         subprocess.run(["dtc","-I","dts","-O","dtb","-o",str(dtb),str(target)],stderr=err,check=True)
     assert parse(dtb)==final14d3a,(dtb,"M14d3a DT roundtrip changed properties")
     print("M14d3a",dtb.name,"2 PMIC alarms; PM8998 raw die ADC; PM8005 stage estimates; threshold/clock unchanged")
+    tm_paths=[p for p,v in final14d3a.items() if b"qcom,qpnp-adc-tm-hc" in v.get("compatible",b"").split(b"\0")]
+    assert len(tm_paths)==1
+    tm=tm_paths[0];tv=final14d3a[tm]
+    assert cells(tv["reg"])==[0x3400,0x100]
+    assert cells(tv["interrupts"])==[0,0x34,0,1]
+    assert cells(tv["qcom,adc_tm-vadc"])==[vh]
+    assert cells(tv["qcom,adc-bit-resolution"])==[15]
+    assert cells(tv["qcom,adc-vdd-reference"])==[1875]
+    assert cells(tv["qcom,decimation"])==cells(tv["qcom,fast-avg-setup"])==[0]
+    mapping=[(0x83,0x60,"vph_pwr",0,1,False),(0x4d,0x68,"msm_therm",2,0,True),(0x51,0x70,"quiet_therm",2,0,True),(0x4c,0x78,"xo_therm",4,0,True)]
+    kids={cells(v["reg"])[0]:(p,v) for p,v in final14d3a.items() if p.rsplit("/",1)[0]==tm}
+    assert set(kids)=={r[0] for r in mapping}
+    for ch,slot,name,scale,prescale,therm in mapping:
+        p,v=kids[ch]
+        assert v["label"]==channels[ch][1]["label"]==name.encode()+b"\0"
+        assert cells(v["qcom,btm-channel-number"])==[slot]
+        assert cells(v["qcom,scale-function"])==cells(channels[ch][1]["qcom,scale-function"])==[scale]
+        assert cells(v["qcom,pre-div-channel-scaling"])==[prescale]
+        assert v["qcom,calibration-type"]== (b"ratiometric\0" if therm else b"absolute\0")
+        assert ("qcom,thermal-node" in v)==therm
+        assert cells(v["qcom,hw-settle-time"])==[2 if therm else 0]
+    put(tm,"compatible","samsung,gts4l-adc-tm-measure",typ="s")
+    put(tm,"io-channels",vh,0x4d,vh,0x51,vh,0x4c)
+    put(tm,"io-channel-names","msm_therm","quiet_therm","xo_therm",typ="s")
+    final14d3b1=parse(dtb)
+    assert set(final14d3b1)==set(final14d3a)
+    assert all(final14d3b1[p]==v for p,v in final14d3a.items() if p!=tm)
+    assert {k:v for k,v in final14d3b1[tm].items() if k not in ("compatible","io-channels","io-channel-names")}=={k:v for k,v in tv.items() if k!="compatible"}
+    with (dest/(dtb.stem+".m14d3b1-adc-tm-slots.tsv")).open("w") as f:
+        w=csv.writer(f,delimiter="\t",lineterminator="\n")
+        w.writerow(["channel","slot","label","scale","prescale","thermal_node"])
+        w.writerows((hex(c),hex(slot),name,scale,pre,therm) for c,slot,name,scale,pre,therm in mapping)
+    with (dest/(dtb.stem+".m14d3b1.dtc.log")).open("w") as err:
+        subprocess.run(["dtc","-I","dtb","-O","dts","-o",str(target),str(dtb)],stderr=err,check=True)
+        subprocess.run(["dtc","-I","dts","-O","dtb","-o",str(dtb),str(target)],stderr=err,check=True)
+    assert parse(dtb)==final14d3b1,(dtb,"M14d3b1 DT roundtrip changed properties")
+    print("M14d3b1",dtb.name,"4 original ADC-TM slots audited; 3 native thermal measurement mappings; no threshold programming")
     print("M11",dtb.name,"redirects",len(m11changes),"unmapped activated-provider references",len(m11unmapped),"active",sum(x[3].startswith("ACTIVE") for x in m11unmapped))
 
     report.extend((dtb.name,*x) for x in changes)
@@ -5622,6 +5863,9 @@ EOF
 cat > "$dest/M14D3A-BOOT-GATE.txt" <<'EOF'
 NOT FLASHABLE. PM8998 and PM8005 native regmap alarm trial retains original zone names and firmware threshold/clock bits; disables shutdown override, enables alarm and checks readback. PM8998 raw HC channel 6 scaling uses original unity-prescale die formula, rejects invalid raw and uses stage bound on ADC failure only if alarm stage nonzero. PM8005 stage-zero 37C is explicitly legacy estimate, not measured. Trip map uses donor revision-specific GEN2 v1 values rather than original fixed GEN1 mapping; stage-derived estimates are not exact temperatures. Added 1000ms polling to cover GEN2 nonzero stage transitions; trial choice. IRQ registered after zone and removed before unregister. Hardware PMIC revisions, scaling, stage behaviour, shutdown and suspend untested. ADC-TM, ICNSS consumers and all prior boot blockers remain. Do not boot.
 EOF
+cat > "$dest/M14D3B1-BOOT-GATE.txt" <<'EOF'
+NOT FLASHABLE. Three original ADC-TM temperature zone names use native HC IIO raw measurement and exact original 34-point 1875mV thermistor table. Whole-degree legacy interpolation converted explicitly to native millidegrees; out-of-calibration values rejected, not clamped. No thermal trips, ADC-TM hardware writes, autonomous monitoring or IRQ claims. Four original slots and provider references preserved; VPH ICNSS client not restored. Original configurable trip ABI and reverse scaling, bank/IRQ synchronization, hardware monitoring and runtime validation remain boot blockers. Do not boot.
+EOF
 # Refresh source manifest to include the actual activated DTS files.
 git add -A
 git diff --cached --stat > "$dest/source-diff-stat.txt"
@@ -5671,6 +5915,9 @@ printf 'M13c.2 section mismatch gate PASSED\n'
 # Validate the independently rebuilt binary and its embedded config.
 "${CROSS_COMPILE}readelf" -h "$out/vmlinux" > "$dest/m7-elf-header.txt"
 "${CROSS_COMPILE}nm" --defined-only "$out/vmlinux" > "$dest/m7-linked-symbols.txt"
+test -s "$out/drivers/thermal/gts4l-adc-tm-measure.o"
+for sym in gts4l_tm_probe gts4l_tm_temp; do grep -Eq "[[:space:]]${sym}$" "$dest/m7-linked-symbols.txt"; done
+printf 'M14d3b1 native ADC-TM measurement driver linked\n'
 test -s "$out/drivers/thermal/gts4l-pmic-alarm.o"
 for sym in gts4l_alarm_probe gts4l_alarm_irq gts4l_alarm_get_temp; do grep -Eq "[[:space:]]${sym}$" "$dest/m7-linked-symbols.txt"; done
 printf 'M14d3a native PMIC alarm linked\n'
@@ -5759,5 +6006,5 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M14d3a.
+# No AK3 installer or boot image is produced at M14d3b1.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
