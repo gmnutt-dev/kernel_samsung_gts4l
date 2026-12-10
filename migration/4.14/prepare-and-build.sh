@@ -99,7 +99,7 @@ mkdir -p "$out"
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
     printf 'persistent_source_root=%s\npersistent_source_fs=%s\nram_work_root=%s\n' "$source_root" "$source_fs" "$work"
-    printf 'device=SM-T830\nstage=M18e\nstatus=Native ARM64 KASLR and relocation restored, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M18f\nstatus=Native relocatable ARM64 with runtime nokaslr diagnostic, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -230,6 +230,10 @@ edit("drivers/power/reset/msm-poweroff.c", "#endif /* CONFIG_RANDOMIZE_BASE */\n
 # M17d: restore the M17a entry code and test only the original Samsung
 # non-PROCA image header convention. Do not add PROCA/TEE code.
 edit("arch/arm64/kernel/head.S", "\t.quad\t0\t\t\t\t// reserved\n\t.quad\t0\t\t\t\t// reserved\n\t.quad\t0\t\t\t\t// reserved\n\t.ascii\t\"ARM\\x64\"", "\t.quad\t0\t\t\t\t// reserved\n\t.quad\t0xecefecef\t\t\t// Samsung non-PROCA image marker\n\t.quad\t0\t\t\t\t// reserved\n\t.ascii\t\"ARM\\x64\"")
+# M18f: extend the early parser to honor a built-in nokaslr token when
+# CMDLINE_EXTEND is selected, without dropping firmware boot arguments.
+# Keep the donor's early FDT mapping, seed wiping and relocation machinery.
+edit("arch/arm64/kernel/kaslr.c", "\tcmdline = kaslr_get_cmdline(fdt);\n\tstr = strstr(cmdline, \"nokaslr\");", "\tif (IS_ENABLED(CONFIG_CMDLINE_EXTEND)) {\n\t\tcmdline = CONFIG_CMDLINE;\n\t\tstr = strstr(cmdline, \"nokaslr\");\n\t\tif (str && (str == cmdline || *(str - 1) == ' ') &&\n\t\t    (!str[7] || str[7] == ' '))\n\t\t\treturn 0;\n\t}\n\n\tcmdline = kaslr_get_cmdline(fdt);\n\tstr = strstr(cmdline, \"nokaslr\");")
 # QDSS gadget belongs to the existing endpoint owner.
 edit("drivers/usb/gadget/function/u_qdss.c", "struct f_qdss *qdss = data_ep->driver_data;", "struct f_qdss *qdss = data_ep->driver_data;\n\tstruct usb_gadget *gadget = qdss->gadget;")
 edit("drivers/usb/gadget/function/u_qdss.c", "struct f_qdss *qdss = ep->driver_data;\n\tint res = 0;", "struct f_qdss *qdss = ep->driver_data;\n\tstruct usb_gadget *gadget = qdss->gadget;\n\tint res = 0;")
@@ -6306,7 +6310,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m18e"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m18f"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -6417,14 +6421,14 @@ print("M15b native zram default compressor:",m[1])
     "All effective Kconfig changes reported; Android ABI and hardware validation remain outstanding.\n")
 print("M15b resolved native memory configuration gate PASSED; effective changed options:",len(changed))
 PY
-# M18e: restore native ARM64 KASLR and its selected RELOCATABLE path.
-# Preserve diagnostic logging but do not supply nokaslr: the first trial
-# must use normal firmware-provided entropy and native relocation.
-cp "$out/.config" "$dest/m18e-before.config"
+# M18f: preserve native ARM64 KASLR build and selected RELOCATABLE path.
+# Disable only runtime randomization using the built-in nokaslr token.
+# Early parser explicitly honors CMDLINE_EXTEND before firmware args.
+cp "$out/.config" "$dest/m18f-before.config"
 scripts/config --file "$out/.config" \
     --enable RANDOMIZE_BASE \
     --disable CMDLINE_FORCE --disable CMDLINE_FROM_BOOTLOADER \
-    --enable CMDLINE_EXTEND --set-str CMDLINE "ignore_loglevel initcall_debug printk.time=1"
+    --enable CMDLINE_EXTEND --set-str CMDLINE "ignore_loglevel initcall_debug printk.time=1 nokaslr"
 make O="$out" HOSTCC="gcc -fcommon" olddefconfig
 python3 - "$out" "$dest" <<'PY'
 from pathlib import Path
@@ -6438,7 +6442,7 @@ def config(p):
         m=re.fullmatch(r"# CONFIG_(\w+) is not set",line)
         if m: d[m[1]]="n"
     return d
-before=config(dest/"m18e-before.config")
+before=config(dest/"m18f-before.config")
 after=config(out/".config")
 assert before.get("RANDOMIZE_BASE")==after.get("RANDOMIZE_BASE")=="y"
 assert before.get("RELOCATABLE")==after.get("RELOCATABLE")=="y"
@@ -6446,16 +6450,16 @@ for k in ("ARM64_MODULE_PLTS","KALLSYMS_BASE_RELATIVE"):
     assert before.get(k)==after.get(k),(k,before.get(k),after.get(k))
 assert after.get("CMDLINE_EXTEND")=="y"
 assert after.get("CMDLINE_FORCE")!="y"
-assert after.get("CMDLINE")=='"ignore_loglevel initcall_debug printk.time=1"'
+assert after.get("CMDLINE")=='"ignore_loglevel initcall_debug printk.time=1 nokaslr"'
 for k in ("PSTORE","PSTORE_RAM","PSTORE_CONSOLE","PSTORE_PMSG","QCOM_WATCHDOG_V2","WATCHDOG","THERMAL","PSI","MEMCG","ZRAM","PROCESS_RECLAIM"):
     assert before.get(k)==after.get(k)=="y",(k,before.get(k),after.get(k))
 assert before.get("PANIC_TIMEOUT")==after.get("PANIC_TIMEOUT")=="5"
 changes=[(k,before.get(k,"absent"),after.get(k,"absent")) for k in sorted(set(before)|set(after)) if before.get(k)!=after.get(k)]
-with (dest/"m18e-config-diff.tsv").open("w") as f:
+with (dest/"m18f-config-diff.tsv").open("w") as f:
     f.write("option\tbefore\tafter\n")
     for row in changes:
         f.write("\t".join(row)+"\n")
-        print("M18e diagnostic config:",*row)
+        print("M18f diagnostic config:",*row)
 PY
 # Verify the native ramoops layout matches the recovery kernel's original
 # region: one 256 KiB record, console, ftrace, pmsg, no per-CPU flags.
@@ -6472,8 +6476,8 @@ for name in msm8998-sec-gts4lwifi-r02 msm8998-sec-gts4lwifi-r04 msm8998-sec-gts4
     fi
 done
 printf 'M17a original ramoops physical layout verified in all three candidate DTBs\n'
-cat > "$dest/M18E-DIAGNOSTIC-GATE.txt" <<'EOF'
-NOT FLASHABLE AS DELIVERED. M18a resealing and M18c recompression controls booted the original 4.4 kernel. M17a through M17d hung after disabling KASLR; the initial M16b1 with KASLR enabled rebooted. Restore CONFIG_RANDOMIZE_BASE=y and selected CONFIG_RELOCATABLE=y to the original resolved migration baseline. Keep verbose initcall logging via CMDLINE_EXTEND, not FORCE. No nokaslr, no new memory or driver changes; retain existing DLOAD guard correction and M17d non-PROCA marker. Test normal firmware-provided seed first. A later runtime-only nokaslr trial must account for the donor early parser preferring /chosen/bootargs. No claims of VINTF compliance or runtime success. Preserve recovery and rollback.
+cat > "$dest/M18F-DIAGNOSTIC-GATE.txt" <<'EOF'
+NOT FLASHABLE AS DELIVERED. M18e restored native KASLR and relocation and returned to continuous reboot, compared with M17d fixed hang. Preserve CONFIG_RANDOMIZE_BASE=y and selected CONFIG_RELOCATABLE=y, and enable runtime nokaslr through CMDLINE_EXTEND. The sole new kernel code change is an early parser check for the built-in token, because the donor normally prefers firmware /chosen/bootargs. No boot arguments discarded, no forced command line, no new memory or driver changes. Retain existing DLOAD guards and Samsung header marker. This disables randomization of the kernel, linear map and module region as provided by the native nokaslr path, not relocation. Physical boot remains unverified. Preserve rollback and recovery.
 EOF
 # Publish requested configuration separately, before any compiler normalization.
 cp "$out/.config" "$dest/requested-kernel.config"
@@ -8521,13 +8525,13 @@ assert 0x80000000+off+size<=0x84f00000
 print("M17d ARM64 header gate PASSED: Samsung non-PROCA marker at offset 0x28; native startup otherwise unchanged")
 PY
 cat > "$dest/M17D-HEADER-GATE.txt" <<'EOF'
-NOT FLASHABLE AS DELIVERED. Working original SM-T830 boot image has ARM64 text offset 0x80000, flags 0xa, reserved field at offset 0x28 = 0xecefecef; M17c had zero in this field. Original Samsung head.S explicitly emits that magic when CONFIG_PROCA is not enabled. Test the original marker only; no PROCA implementation, secure-world calls, firmware or bootloader changes. Remove M17c physical and early mapping checkpoints entirely. M18e retains graphics and verbose initcall logging, restores native KASLR/RELOCATABLE, and uses unique M18e release suffix. Compile-time gate checks head.S differs from pinned donor by precisely one header data line, setup.c matches donor plus the exact existing M4 Samsung hardware revision parser, and emitted header fields match expected values. This is a compatibility hypothesis, not proof that bootloader consumes the marker. Persistent RAM logging was unavailable during previous trial. Preserve recovery and original rollback boot image.
+NOT FLASHABLE AS DELIVERED. Working original SM-T830 boot image has ARM64 text offset 0x80000, flags 0xa, reserved field at offset 0x28 = 0xecefecef; M17c had zero in this field. Original Samsung head.S explicitly emits that magic when CONFIG_PROCA is not enabled. Test the original marker only; no PROCA implementation, secure-world calls, firmware or bootloader changes. Remove M17c physical and early mapping checkpoints entirely. M18f retains graphics and verbose initcall logging, preserves native KASLR/RELOCATABLE build, requests runtime nokaslr and uses unique M18f release suffix. Compile-time gate checks head.S differs from pinned donor by precisely one header data line, setup.c matches donor plus the exact existing M4 Samsung hardware revision parser, and emitted header fields match expected values. This is a compatibility hypothesis, not proof that bootloader consumes the marker. Persistent RAM logging was unavailable during previous trial. Preserve recovery and original rollback boot image.
 EOF
-# M18e: require actual embedded configuration and linked relocation metadata.
+# M18f: require actual embedded configuration and linked relocation metadata.
 for cfg in "$dest/kernel.config" "$dest/m7-embedded.config" "$dest/requested-kernel.config"; do
     grep -Fxq 'CONFIG_RANDOMIZE_BASE=y' "$cfg"
     grep -Fxq 'CONFIG_RELOCATABLE=y' "$cfg"
-    grep -Fxq 'CONFIG_CMDLINE="ignore_loglevel initcall_debug printk.time=1"' "$cfg"
+    grep -Fxq 'CONFIG_CMDLINE="ignore_loglevel initcall_debug printk.time=1 nokaslr"' "$cfg"
 done
 python3 - "$out" "$dest" <<'PY'
 from pathlib import Path
@@ -8555,8 +8559,23 @@ with (o/"vmlinux").open("rb") as f:
 symbols=(d/"System.map").read_text()
 for sym in ("kaslr_early_init","__relocate_kernel"):
     assert re.search(r"\s"+re.escape(sym)+r"$",symbols,re.M),sym
-(d/"m18e-relocation-gate.txt").write_text("CONFIG_RANDOMIZE_BASE=y\nCONFIG_RELOCATABLE=y\nNative kaslr_early_init and __relocate_kernel linked\n.rela.dyn entries: "+str(count)+"\nNo runtime nokaslr requested\n")
-print("M18e native KASLR/relocation gate PASSED; .rela.dyn entries:",count)
+(d/"m18f-relocation-gate.txt").write_text("CONFIG_RANDOMIZE_BASE=y\nCONFIG_RELOCATABLE=y\nNative kaslr_early_init and __relocate_kernel linked\n.rela.dyn entries: "+str(count)+"\nRuntime nokaslr requested via CMDLINE_EXTEND; early parser explicitly recognizes it\n")
+print("M18f native KASLR/relocation gate PASSED; .rela.dyn entries:",count)
 PY
-# No AK3 installer or flashable boot image is produced at M18e.
+# M18f source gate: exactly one intended early parser addition.
+python3 - "$donor" "$dest" <<'PY'
+from pathlib import Path
+import subprocess,sys
+root,d=map(Path,sys.argv[1:])
+p="arch/arm64/kernel/kaslr.c"
+base=subprocess.check_output(["git","-C",str(root),"show","HEAD:"+p],text=True)
+added='\tif (IS_ENABLED(CONFIG_CMDLINE_EXTEND)) {\n\t\tcmdline = CONFIG_CMDLINE;\n\t\tstr = strstr(cmdline, "nokaslr");\n\t\tif (str && (str == cmdline || *(str - 1) == \' \') &&\n\t\t    (!str[7] || str[7] == \' \'))\n\t\t\treturn 0;\n\t}\n\n'
+actual=(root/p).read_text()
+assert actual.count(added)==1 and actual.replace(added,"",1)==base
+assert (d/"kernel.config").read_text().count('CONFIG_CMDLINE="ignore_loglevel initcall_debug printk.time=1 nokaslr"')==1
+assert 'CONFIG_CMDLINE_EXTEND=y' in (d/"m7-embedded.config").read_text().splitlines()
+(d/"M18F-RUNTIME-NOKASLR.txt").write_text("Native relocation retained. Built-in nokaslr recognized before the firmware bootargs lookup; native seed retrieval and early FDT mapping preserved. No CMDLINE_FORCE. Diagnostic only, not a permanent security configuration. Physical behavior not yet known.\n")
+print("M18f early nokaslr parser source gate PASSED")
+PY
+# No AK3 installer or flashable boot image is produced at M18f.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
