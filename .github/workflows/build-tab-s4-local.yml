@@ -85,11 +85,97 @@ jobs:
           printf 'Verified local artifacts: %s\n' "$dest"
           printf '### Verified local kernel artifacts\n\n`%s`\n' "$dest" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Package flashable AnyKernel3 ZIP (SM-T830)
+        shell: bash
+        env:
+          AK3_REV: 41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1
+        run: |
+          set -euo pipefail
+          dest="$ARTIFACT_ROOT/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          (cd "$dest"; sha256sum -c SHA256SUMS)
+          work="$(mktemp -d "$RUNNER_TEMP/tab-s4-ak3.XXXXXX")"
+          trap 'rm -rf -- "$work"' EXIT
+          git init -q "$work/upstream"
+          git -C "$work/upstream" fetch --depth=1 https://github.com/osm0sis/AnyKernel3.git "$AK3_REV"
+          test "$(git -C "$work/upstream" rev-parse FETCH_HEAD)" = "$AK3_REV"
+          mkdir "$work/package"
+          git -C "$work/upstream" archive FETCH_HEAD | tar -xf - -C "$work/package"
+          cd "$work/package"
+          # Replace only the kernel, retaining the installed DTB and ramdisk.
+          cp "$dest/Image.gz" Image.gz
+          cat > anykernel.sh <<'AK3'
+          ### AnyKernel3 - Galaxy Tab S4 Wi-Fi kernel
+          properties() { '
+          kernel.string=Tab S4 Stage 8G - SM-T830
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=1
+          device.name1=gts4lwifi
+          device.name2=gts4llte
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+          BLOCK=/dev/block/bootdevice/by-name/boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+          . tools/ak3-core.sh;
+          # Unified ROMs can report gts4llte on Wi-Fi hardware.
+          # Require positive SM-T830 model identification for that alias.
+          wifi=0
+          for prop in ro.product.device ro.build.product ro.product.vendor.device ro.vendor.product.device; do
+            [ "$(getprop "$prop")" = gts4lwifi ] && wifi=1
+          done
+          for prop in ro.product.model ro.product.vendor.model ro.product.odm.model ro.product.system.model ro.product.product.model; do
+            case "$(getprop "$prop")" in
+              SM-T830) wifi=1;;
+              SM-T835*|SM-T837*) abort "LTE hardware is not supported by this package";;
+            esac
+          done
+          [ "$wifi" = 1 ] || abort "Unable to confirm SM-T830 Wi-Fi hardware";
+          [ -b "$BLOCK" ] || abort "Boot partition not found";
+          split_boot;
+          flash_boot;
+          AK3
+          sh -n anykernel.sh
+          test -s META-INF/com/google/android/update-binary
+          test -s tools/ak3-core.sh
+          test -s tools/magiskboot
+          test -s tools/busybox
+          test -s LICENSE
+          chmod 755 anykernel.sh
+          package="TabS4-Stage8G-SM-T830-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT.zip"
+          python3 -m zipfile -c "$work/$package" anykernel.sh Image.gz META-INF tools LICENSE
+          unzip -t "$work/$package"
+          unzip -p "$work/$package" Image.gz | cmp - "$dest/Image.gz"
+          unzip -p "$work/$package" anykernel.sh | cmp - anykernel.sh
+          mv "$work/$package" "$dest/$package"
+          (cd "$dest"; sha256sum "$package" > "$package.sha256")
+          printf 'AnyKernel3 template: %s\n' "$AK3_REV" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Flashable package: %s\n' "$package" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload flashable AnyKernel3 package
+        uses: actions/upload-artifact@v4
+        with:
+          name: TabS4-SM-T830-Stage8G-AK3-${{ github.run_number }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.ARTIFACT_ROOT }}/${{ github.run_id }}-${{ github.run_attempt }}/TabS4-Stage8G-SM-T830-*.zip
+            ${{ env.ARTIFACT_ROOT }}/${{ github.run_id }}-${{ github.run_attempt }}/TabS4-Stage8G-SM-T830-*.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
       - name: Upload verified kernel artifacts to GitHub
         uses: actions/upload-artifact@v4
         with:
-          name: TabS4-SM-T830-Stage8G-${{ github.run_number }}-${{ github.run_attempt }}
-          path: ${{ env.ARTIFACT_ROOT }}/${{ github.run_id }}-${{ github.run_attempt }}/
+          name: TabS4-SM-T830-Stage8G-raw-${{ github.run_number }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.ARTIFACT_ROOT }}/${{ github.run_id }}-${{ github.run_attempt }}/
+            !${{ env.ARTIFACT_ROOT }}/${{ github.run_id }}-${{ github.run_attempt }}/TabS4-Stage8G-SM-T830-*.zip
+            !${{ env.ARTIFACT_ROOT }}/${{ github.run_id }}-${{ github.run_attempt }}/TabS4-Stage8G-SM-T830-*.zip.sha256
           if-no-files-found: error
           compression-level: 1
           retention-days: 7
