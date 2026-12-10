@@ -173,6 +173,11 @@ p.write_text(a+"#else"+b)
 edit("drivers/irqchip/irq-gic-v3.c", "gicv2m_init_gicv3(&node->fwnode, gic_data.domain);", "gicv2m_init(domain_handle, gic_data.domain);")
 # Matching enabled-config accessor, using the donor's actual state.
 edit("drivers/power/reset/msm-poweroff.c", "static void enable_emergency_dload_mode(void)\n{\n\tint ret;", "static bool get_dload_mode(void)\n{\n\treturn dload_mode_enabled;\n}\n\nstatic void enable_emergency_dload_mode(void)\n{\n\tint ret;")
+# M17a build fix: DLOAD sysfs helpers are used under QCOM_DLOAD_MODE,
+# independently of KASLR. Leave the actual KASLR IMEM operations guarded.
+edit("drivers/power/reset/msm-poweroff.c", "#ifdef CONFIG_RANDOMIZE_BASE\n\n/* interface for exporting attributes */", "#ifdef CONFIG_QCOM_DLOAD_MODE\n\n/* interface for exporting attributes */")
+edit("drivers/power/reset/msm-poweroff.c", "#if defined(CONFIG_RANDOMIZE_BASE) && defined(CONFIG_QCOM_DLOAD_MODE)\nstatic ssize_t attr_show", "#ifdef CONFIG_QCOM_DLOAD_MODE\nstatic ssize_t attr_show")
+edit("drivers/power/reset/msm-poweroff.c", "#endif /* CONFIG_RANDOMIZE_BASE */\n\nstatic int msm_reboot_call", "#endif /* CONFIG_QCOM_DLOAD_MODE */\n\nstatic int msm_reboot_call")
 # QDSS gadget belongs to the existing endpoint owner.
 edit("drivers/usb/gadget/function/u_qdss.c", "struct f_qdss *qdss = data_ep->driver_data;", "struct f_qdss *qdss = data_ep->driver_data;\n\tstruct usb_gadget *gadget = qdss->gadget;")
 edit("drivers/usb/gadget/function/u_qdss.c", "struct f_qdss *qdss = ep->driver_data;\n\tint res = 0;", "struct f_qdss *qdss = ep->driver_data;\n\tstruct usb_gadget *gadget = qdss->gadget;\n\tint res = 0;")
@@ -6414,7 +6419,7 @@ for name in msm8998-sec-gts4lwifi-r02 msm8998-sec-gts4lwifi-r04 msm8998-sec-gts4
 done
 printf 'M17a original ramoops physical layout verified in all three candidate DTBs\n'
 cat > "$dest/M17A-DIAGNOSTIC-GATE.txt" <<'EOF'
-NOT FLASHABLE AS DELIVERED. First physical M16b1 boot rebooted before animation; recovery last_kmsg contained recovery bootloader log, recovery dmesg was 4.4, pstore empty. This trial disables KASLR via Kconfig (including dependent relocation/module settings as resolved by Kconfig) and adds verbose initcall logging using CMDLINE_EXTEND, not FORCE. No donor source changes, no RAM logging region changes, no watchdog or thermal protection changes, no memory-management changes. A diagnostic trial, not a production security setting. If it still fails without logs, investigate bootloader handoff, early persistent instrumentation and reserved-memory ownership. Restore baseline KASLR before normal use. Do not assume verbose logging can capture a crash before ramoops registration. Repackage only using verified original backup, fresh payload checksums and matching AVB metadata; preserve known-good rollback and recovery.
+NOT FLASHABLE AS DELIVERED. First physical M16b1 boot rebooted before animation; recovery last_kmsg contained recovery bootloader log, recovery dmesg was 4.4, pstore empty. This trial disables KASLR via Kconfig (including dependent relocation/module settings as resolved by Kconfig) and adds verbose initcall logging using CMDLINE_EXTEND, not FORCE. Only donor source change for M17a is a compile-guard correction in msm-poweroff.c: DLOAD sysfs helper declarations and definitions follow QCOM_DLOAD_MODE independently of RANDOMIZE_BASE. KASLR-specific IMEM code retains its existing guards. No RAM logging region changes, no watchdog or thermal protection changes, no memory-management changes. A diagnostic trial, not a production security setting. If it still fails without logs, investigate bootloader handoff, early persistent instrumentation and reserved-memory ownership. Restore baseline KASLR before normal use. Do not assume verbose logging can capture a crash before ramoops registration. Repackage only using verified original backup, fresh payload checksums and matching AVB metadata; preserve known-good rollback and recovery.
 EOF
 # Publish requested configuration separately, before any compiler normalization.
 cp "$out/.config" "$dest/requested-kernel.config"
