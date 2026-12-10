@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M8: native MSM8998 clock providers and opt-in legacy clock translation. Samsung hardware graft onto the OnePlus CAF 4.14 kernel.
+# M9: RPM clock and PLL integration; effective configuration verification. Samsung hardware graft onto the OnePlus CAF 4.14 kernel.
 # Never flash this integration trial: compiling is not proof of board compatibility.
 set -euo pipefail
 dest="$(realpath "$1")"
@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M8\nstatus=clock integration trial, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M9\nstatus=RPM/PLL clock integration trial, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -999,6 +999,106 @@ for name,entries in maps.items():
     assert 0xffffffff not in entries
 print("M8 translation generator checks passed; board opt-in remains disabled")
 PY
+# M9: the donor RPM clock driver already uses msm_rpm_send_message().
+# Enable it against the existing CAF RPM transport rather than enabling
+# the unrelated upstream transport just to satisfy a stale dependency.
+python3 - "$donor" "$samsung" "$dest" <<'PY'
+from pathlib import Path
+import re, sys, csv
+root,old,dest=map(Path,sys.argv[1:])
+def edit(path,a,b):
+    p=root/path
+    s=p.read_text()
+    assert s.count(a)==1,(path,a,s.count(a))
+    p.write_text(s.replace(a,b))
+edit("drivers/clk/qcom/Kconfig",
+     'config QCOM_CLK_SMD_RPM\n\ttristate "RPM over SMD based Clock Controller"\n\tdepends on COMMON_CLK_QCOM && QCOM_SMD_RPM',
+     'config QCOM_CLK_SMD_RPM\n\ttristate "RPM over SMD based Clock Controller"\n\tdepends on COMMON_CLK_QCOM && MSM_RPM_SMD')
+# Generate source-checked cross-provider mappings. Keep the actual DTs
+# untouched: RPM controller probe, IRQ and transport still need migration.
+# Distinguish direct RPM resources from the independent voter objects.
+def defs(p):
+    return {k:int(v,0) for k,v in re.findall(r"^#define\s+(\w+)\s+(0x[0-9a-fA-F]+|\d+)\b",p.read_text(),re.M)}
+def table(p,n):
+    s=re.sub(r'/\*.*?\*/|//[^\n]*','',p.read_text(),flags=re.S)
+    m=re.search(r'\b'+re.escape(n)+r'\s*\[\s*\]\s*=\s*\{(.*?)^\s*\};',s,re.M|re.S)
+    assert m,n
+    return m.group(1)
+legacy=defs(old/"include/dt-bindings/clock/msm-clocks-8998.h")
+rpm=table(root/"drivers/clk/qcom/clk-smd-rpm.c","msm8998_clks")
+native=dict(re.findall(r'\[(\w+)\]\s*=\s*&(\w+)\.hw',rpm))
+indices=defs(root/"include/dt-bindings/clock/qcom,rpmcc.h")
+rpm_old=set(re.findall(r'CLK_LIST\(\s*(\w+)\s*\)',table(old/"drivers/clk/msm/clock-gcc-8998.c","msm_clocks_rpm_8998")))
+# Explicit aliases are based on the actual donor's resource and voter
+# objects, not merely similar names. MMSSNOC_AXI uses a new voter
+# wrapping the RPM resource; preserve the separate native voter.
+aliases={
+ "cxo_clk_src":"RPM_SMD_XO_CLK_SRC","cxo_clk_src_ao":"RPM_SMD_XO_A_CLK_SRC",
+ "cxo_dwc3_clk":"CXO_SMD_DWC3_CLK","cxo_lpm_clk":"CXO_SMD_LPM_CLK",
+ "cxo_pil_lpass_clk":"CXO_SMD_PIL_LPASS_CLK","cxo_pil_ssc_clk":"CXO_SMD_PIL_SSC_CLK",
+ "ipa_clk":"RPM_SMD_IPA_CLK","ce1_clk":"RPM_SMD_CE1_CLK","qdss_clk":"RPM_SMD_QDSS_CLK",
+ "ln_bb_clk1":"RPM_SMD_LN_BB_CLK1","ln_bb_clk2":"RPM_SMD_LN_BB_CLK2","rf_clk2_pin":"RPM_SMD_RF_CLK2_PIN",
+ "aggre1_noc_clk":"RPM_SMD_AGGR1_NOC_CLK","aggre1_noc_a_clk":"RPM_SMD_AGGR1_NOC_A_CLK",
+ "aggre2_noc_clk":"RPM_SMD_AGGR2_NOC_CLK","aggre2_noc_a_clk":"RPM_SMD_AGGR2_NOC_A_CLK",
+ "cnoc_clk":"RPM_SMD_CNOC_CLK","cnoc_a_clk":"RPM_SMD_CNOC_A_CLK",
+ "snoc_clk":"RPM_SMD_SNOC_CLK","snoc_a_clk":"RPM_SMD_SNOC_A_CLK",
+ "bimc_msmbus_clk":"BIMC_MSMBUS_CLK","bimc_msmbus_a_clk":"BIMC_MSMBUS_A_CLK",
+ "qseecom_ce1_clk":"QSEECOM_CE1_CLK","qcrypto_ce1_clk":"QCRYPTO_CE1_CLK","qcedev_ce1_clk":"QCEDEV_CE1_CLK",
+ "mmssnoc_axi_clk":"MMSSNOC_AXI_CLK","mmssnoc_axi_a_clk":"MMSSNOC_AXI_A_CLK",
+}
+rows=[]
+for field,sym in aliases.items():
+    assert field in rpm_old and "clk_"+field in legacy and sym in native and sym in indices,(field,sym)
+    rows.append(("gcc",hex(legacy["clk_"+field]),"clk_"+field,"rpmcc",sym,indices[sym],native[sym],"candidate; check RPM resource/vote semantics"))
+cpu=table(root/"drivers/clk/qcom/clk-cpu-osm-legacy.c","osm_qcom_clk_hws")
+ci=defs(root/"include/dt-bindings/clock/qcom,cpu-osm.h")
+for field,sym in [("pwrcl_clk","PWRCL_CLK"),("perfcl_clk","PERFCL_CLK")]:
+    assert re.search(r'\['+sym+r'\]\s*=\s*&'+field+r'\.hw',cpu)
+    rows.append(("cpu",hex(legacy["clk_"+field]),"clk_"+field,"cpu-osm",sym,ci[sym],field,"candidate; preserve Samsung speedbin tables"))
+# The donor's actual MSM8998 MDSS tree uses the 10nm PLL implementation.
+# Map identical DSI mux objects and explicit DP divider/mux candidates.
+# Do NOT equate legacy 2x/div5 with native /10 or alias the 8998 HDMI PLL
+# to the unrelated 28lpm hardware.
+pi=defs(root/"include/dt-bindings/clock/mdss-10nm-pll-clk.h")
+pll=[
+ ("dsi0","dsi0pll_byteclk_mux","BYTECLK_MUX_0_CLK","dsi0pll_byteclk_mux"),
+ ("dsi0","dsi0pll_pclk_mux","PCLK_MUX_0_CLK","dsi0pll_pclk_mux"),
+ ("dsi1","dsi1pll_byteclk_mux","BYTECLK_MUX_1_CLK","dsi1pll_byteclk_mux"),
+ ("dsi1","dsi1pll_pclk_mux","PCLK_MUX_1_CLK","dsi1pll_pclk_mux"),
+ ("dp","vco_divsel_two_clk_src","DP_VCO_DIVIDED_TWO_CLK_SRC","dp_vco_divsel_two_clk_src"),
+ ("dp","vco_divsel_four_clk_src","DP_VCO_DIVIDED_FOUR_CLK_SRC","dp_vco_divsel_four_clk_src"),
+ ("dp","vco_divided_clk_src_mux","DP_VCO_DIVIDED_CLK_SRC_MUX","dp_phy_pll_vco_div_clk"),
+]
+for provider,field,sym,obj in pll:
+    source=root/("drivers/clk/qcom/mdss/mdss-"+("dp" if provider=="dp" else "dsi")+"-pll-10nm.c")
+    assert re.search(r'\['+sym+r'\]\s*=\s*&'+obj+r'(?:\.clkr)?\.hw',source.read_text()),sym
+    rows.append((provider,hex(legacy["clk_"+field]),"clk_"+field,provider+"-10nm",sym,pi[sym],obj,"candidate; verify PLL rates/parents/bindings"))
+with (dest/"m9-cross-provider-clock-map.tsv").open("w") as f:
+    w=csv.writer(f,delimiter="\t",lineterminator="\n")
+    w.writerow(["old_provider","legacy_id","legacy_symbol","native_provider","native_symbol","native_index","native_object","status"])
+    w.writerows(rows)
+print("M9 RPM candidates",len(aliases),"CPU candidates",2,"PLL candidates",len(pll))
+# Capture the legacy and native provider definitions, including interrupt
+# and regulator dependencies, for the next actual binding migration.
+files=["drivers/rpmsg/rpm-smd.c","drivers/clk/qcom/clk-smd-rpm.c","drivers/clk/qcom/clk-cpu-osm-legacy.c","drivers/clk/qcom/mdss/mdss-pll.c"]
+with (dest/"m9-provider-binding-evidence.txt").open("w") as f:
+    for rel in files:
+        f.write("\n=== "+rel+" ===\n")
+        for i,l in enumerate((root/rel).read_text().splitlines(),1):
+            if re.search(r'compatible|of_irq_get|of_platform_populate|of_iomap|devm_regulator_get|of_clk_add_provider|devm_clk_get',l):
+                f.write(f"{i}: {l}\n")
+    f.write("\n=== donor MSM8998 DT RPM and CPU provider declarations ===\n")
+    s=(root/"arch/arm64/boot/dts/qcom/msm8998.dtsi").read_text()
+    for anchor in ("rpm_bus:","rpm-glink {","clock_cpu:","clock_gcc:"):
+        a=s.index(anchor)
+        f.write(s[a:a+1100]+"\n")
+(dest/"M9-BOOT-GATE.txt").write_text(
+    "NOT FLASHABLE. Cross-provider map is evidence only; actual board DTs unchanged.\n"
+    "RPM transport expects qcom,rpm-smd and an IRQ; Samsung uses qcom,rpm-glink and lacks that IRQ. Do not activate clock providers until binding and regulator review.\n"
+    "GCC CE1 fixed-factor objects are outside the registered provider table and overlap native PLL indices; need separate namespace. Do not blindly expose via hwclks.\n"
+    "CPU OSM needs compatible and parent-clock reconciliation. Keep Samsung speedbin/voltage tables.\n"
+    "DP link divider and HDMI PLL are deliberately unmapped. Debug muxes, auxiliary MMCC clocks, audio, ADC, thermal, ABI remain open.\n")
+PY
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
 config SEC_GTS4LWIFI_PROJECT
@@ -1121,6 +1221,9 @@ scripts/config --file "$out/.config" \
     --enable WCD9XXX_CODEC_CORE --enable MSM_CDC_PINCTRL --enable SND_HWDEP_ROUTING \
     --enable COMMON_CLK_QCOM --enable MSM_GCC_8998 --enable MSM_MMCC_8998 \
     --enable MSM_GPUCC_8998 --disable CLOCK_CPU_OSM --enable CLOCK_CPU_OSM_LEGACY \
+    --enable QCOM_CLK_SMD_RPM --enable REGULATOR_RPM_SMD --enable QCOM_MDSS_PLL \
+    --disable LTO --disable LTO_CLANG --enable LTO_NONE --disable CFI_CLANG \
+    --disable SHADOW_CALL_STACK --disable INIT_STACK_ALL_ZERO --disable LD_DEAD_CODE_DATA_ELIMINATION \
     --enable EXTCON --enable MOTOR_S2MU004 \
     --enable USB --enable USB_GADGET --enable USB_DWC3 \
     --enable USB_DWC3_DUAL_ROLE --enable USB_DWC3_MSM \
@@ -1129,7 +1232,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m8"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m9"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -1140,19 +1243,25 @@ else
     echo 'compat_vdso=disabled for this trial: ARM32 toolchain unavailable' >> "$dest/manifest.txt"
 fi
 make O="$out" HOSTCC="gcc -fcommon" olddefconfig
+# Publish requested configuration separately, before any compiler normalization.
+cp "$out/.config" "$dest/requested-kernel.config"
 cp "$out/.config" "$dest/kernel.config"
 # Record every original enabled setting that was not preserved.
 # This includes legitimate removals/renames and unported drivers.
 grep -E '^CONFIG_[A-Za-z0-9_]+=(y|m)$' "$samsung/arch/arm64/configs/gts4lwifi_defconfig" | sort > "$dest/samsung-enabled.txt"
 grep -E '^CONFIG_[A-Za-z0-9_]+=(y|m)$' "$out/.config" | sort > "$dest/migration-enabled.txt"
 comm -23 "$dest/samsung-enabled.txt" "$dest/migration-enabled.txt" > "$dest/config-not-preserved.txt"
-for opt in ARCH_MSM8998 SEC_GTS4LWIFI_PROJECT QCOM_KGSL QCOM_KGSL_OLD_BINARIES_COMPAT ION ION_LEGACY FB_MSM_MDSS FB_MSM_MDSS_SAMSUNG PANEL_ANA38401_AMSA05RB01_WQXGA TOUCHSCREEN_FTS1BA90A INPUT_WACOM EPEN_WACOM_W9019 BATTERY_SAMSUNG BATTERY_SAMSUNG_V2 MFD_S2MU004 SCSI_UFS_QCOM ANDROID_BINDER_IPC ZRAM MEMCG PSI USB_DWC3 USB_DWC3_DUAL_ROLE USB_DWC3_MSM EXTCON COMMON_CLK_QCOM MSM_GCC_8998 MSM_MMCC_8998 MSM_GPUCC_8998 CLOCK_CPU_OSM_LEGACY; do
+for opt in ARCH_MSM8998 SEC_GTS4LWIFI_PROJECT QCOM_KGSL QCOM_KGSL_OLD_BINARIES_COMPAT ION ION_LEGACY FB_MSM_MDSS FB_MSM_MDSS_SAMSUNG PANEL_ANA38401_AMSA05RB01_WQXGA TOUCHSCREEN_FTS1BA90A INPUT_WACOM EPEN_WACOM_W9019 BATTERY_SAMSUNG BATTERY_SAMSUNG_V2 MFD_S2MU004 SCSI_UFS_QCOM ANDROID_BINDER_IPC ZRAM MEMCG PSI USB_DWC3 USB_DWC3_DUAL_ROLE USB_DWC3_MSM EXTCON COMMON_CLK_QCOM MSM_GCC_8998 MSM_MMCC_8998 MSM_GPUCC_8998 CLOCK_CPU_OSM_LEGACY QCOM_CLK_SMD_RPM REGULATOR_RPM_SMD QCOM_MDSS_PLL; do
     if grep -Fxq "CONFIG_$opt=y" "$out/.config"; then
         printf '%s=enabled\n' "$opt"
     else
         printf '%s=MISSING_OR_NOT_BUILT_IN\n' "$opt"
     fi
 done | tee "$dest/critical-config.txt"
+if grep -q MISSING_OR_NOT_BUILT_IN "$dest/critical-config.txt"; then
+    echo "Critical configuration gate failed" >&2
+    exit 1
+fi
 # M7: examine actual generated config and DTBs, without changing hardware
 # bindings. Reports are evidence for subsequent ports, not boot approval.
 python3 - "$donor" "$samsung" "$dest" <<'PY'
@@ -1361,6 +1470,29 @@ for (dtb,p,hit),n in sorted(counts.items()):
     if "r06" in dtb:print("M8 r06",p,"candidate" if hit else "unmapped",n)
 (d/"M8-BOOT-GATE.txt").write_text("NOT FLASHABLE. Native GCC/MMCC/GPUCC and legacy CPU OSM compiled for audit. No board provider compatible or hashed ID is changed; no samsung,legacy-clock-ids property is emitted. Candidate mappings are exact source-table symbol matches, not verified clock register, parent, rate or voltage semantics. Unmapped IDs, RPM clocks/regulators, display PLLs, CPU OSM, ADC/thermal, vendor ABI and device-tree provider activation remain blockers.\n")
 PY
+# M9: count distinct board mappings by old provider, not by global hash.
+python3 - "$dest" <<'PY'
+import csv,sys,collections
+from pathlib import Path
+d=Path(sys.argv[1])
+def read(n):
+    with (d/n).open() as f:return list(csv.DictReader(f,delimiter="\t"))
+maps={(r["old_provider"],r["legacy_id"]):r for r in read("m9-cross-provider-clock-map.tsv")}
+paths={"qcom,gcc@100000":"gcc","qcom,cpu-clock-8998@179c0000":"cpu","qcom,mdss_dsi_pll@c994400":"dsi0","qcom,mdss_dsi_pll@c996400":"dsi1","qcom,mdss_dp_pll@c011000":"dp"}
+counts=collections.Counter()
+with (d/"m9-board-clock-coverage.tsv").open("w") as f:
+    w=csv.writer(f,delimiter="\t",lineterminator="\n")
+    w.writerow(["dtb","old_provider","legacy_id","legacy_symbol","native_provider","native_symbol","native_index","status"])
+    for r in read("m8-board-clock-coverage.tsv"):
+        if r["native_index"]:
+            row=(r["dtb"],r["provider"],r["legacy_id"],r["legacy_symbols"],"same controller",r["native_symbol"],r["native_index"],"M8 candidate")
+        else:
+            m=maps.get((paths.get(r["provider"].rsplit("/",1)[-1]),r["legacy_id"]))
+            row=(r["dtb"],r["provider"],r["legacy_id"],r["legacy_symbols"],m["native_provider"] if m else "",m["native_symbol"] if m else "",m["native_index"] if m else "","M9 candidate" if m else "unmapped")
+        w.writerow(row)
+        if "r06" in r["dtb"]:counts[row[-1]]+=1
+print("M9 r06 coverage:",dict(counts))
+PY
 # Keep compiling independent objects after an error to expose integration blockers.
 jobs="$(nproc)"
 if (( jobs > 24 )); then jobs=24; fi
@@ -1392,6 +1524,18 @@ fi
 cp "$out/System.map" "$dest/System.map"
 "$donor/scripts/extract-ikconfig" "$out/arch/arm64/boot/Image.gz" > "$dest/m7-embedded.config"
 cmp "$out/.config" "$dest/m7-embedded.config"
+# Kbuild may rewrite .config during compiler checks. Publish the effective
+# configuration only after linking and verify the actual artifact bytes.
+cp "$out/.config" "$dest/kernel.config"
+diff -u "$dest/requested-kernel.config" "$dest/kernel.config" > "$dest/m9-config-normalization.diff" || test "$?" = 1
+cmp "$dest/kernel.config" "$dest/m7-embedded.config"
+if grep -Fxq "CONFIG_LTO_CLANG=y" "$dest/kernel.config"; then exit 1; fi
+printf "M9 effective config matches embedded binary\n"
+# Recheck all critical options after compiler normalization.
+while IFS="=" read -r opt state; do
+    test "$state" = enabled
+    grep -Fxq "CONFIG_$opt=y" "$dest/kernel.config"
+done < "$dest/critical-config.txt"
 gzip -t "$out/arch/arm64/boot/Image.gz"
 # Correlate literal compatible candidates with built object files. This is
 # evidence of compilation only; probe and module/runtime compatibility remain untested.
@@ -1410,5 +1554,5 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M8.
-(cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config > SHA256SUMS)
+# No AK3 installer or boot image is produced at M9.
+(cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
