@@ -174,6 +174,48 @@ static void msm_iommu_map_release(struct msm_iommu_map *map)
 	kfree(map);
 }
 
+/* Optional allocation-failure-driven eviction. Never run in a VM
+ * shrinker: map/unmap already serialize DMA operations on this mutex.
+ * Bound the number of records visited and maps released per failure.
+ */
+static unsigned int stage8h_evict_on_failure;
+module_param_named(stage8h_evict_on_failure, stage8h_evict_on_failure, uint, 0644);
+static atomic64_t stage8h_evicted_maps = ATOMIC64_INIT(0);
+static atomic64_t stage8h_evicted_bytes = ATOMIC64_INIT(0);
+
+static int stage8h_iommu_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE, "evicted_maps=%lld evicted_bytes=%lld\n",
+		(long long)atomic64_read(&stage8h_evicted_maps),
+		(long long)atomic64_read(&stage8h_evicted_bytes));
+}
+static const struct kernel_param_ops stage8h_iommu_ops = {
+	.get = stage8h_iommu_get,
+};
+module_param_cb(stage8h_iommu_stats, &stage8h_iommu_ops, NULL, 0444);
+
+static void stage8h_evict_idle(struct device *dev, unsigned int budget)
+{
+	struct rb_node *node, *next;
+	struct msm_iommu_meta *meta;
+	struct msm_iommu_map *map;
+	unsigned int visited = 0;
+
+	for (node = rb_first(&iommu_root); node && budget && visited < 256;
+	     node = next, visited++) {
+		next = rb_next(node);
+		meta = rb_entry(node, struct msm_iommu_meta, node);
+		map = msm_iommu_lookup(meta, dev);
+		if (!map || map->users || !map->idle_accounted)
+			continue;
+		atomic64_inc(&stage8h_evicted_maps);
+		atomic64_add(map->bytes, &stage8h_evicted_bytes);
+		msm_iommu_map_release(map);
+		msm_iommu_meta_reap(meta);
+		budget--;
+	}
+}
+
 static bool msm_iommu_map_matches(struct msm_iommu_map *map,
 		struct scatterlist *sg, int nents, enum dma_data_direction dir,
 		struct dma_attrs *attrs)
@@ -304,8 +346,13 @@ out_free:
 out_reap:
 	msm_iommu_meta_reap(meta);
 out:
-	if (ret <= 0)
+	if (ret <= 0) {
+		unsigned int budget = min_t(unsigned int,
+			READ_ONCE(stage8h_evict_on_failure), 32);
 		atomic64_inc(&stage8b_failed);
+		if (budget && (ret == -ENOMEM || ret == 0))
+			stage8h_evict_idle(dev, budget);
+	}
 	mutex_unlock(&msm_iommu_map_mutex);
 	return ret;
 }
