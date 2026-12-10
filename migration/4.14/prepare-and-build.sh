@@ -99,7 +99,7 @@ mkdir -p "$out"
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
     printf 'persistent_source_root=%s\npersistent_source_fs=%s\nram_work_root=%s\n' "$source_root" "$source_fs" "$work"
-    printf 'device=SM-T830\nstage=M17c\nstatus=Early ARM64 persistent checkpoint diagnostic, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M17d\nstatus=Samsung non-PROCA ARM64 image header compatibility diagnostic, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -227,96 +227,9 @@ edit("drivers/power/reset/msm-poweroff.c", "static void enable_emergency_dload_m
 edit("drivers/power/reset/msm-poweroff.c", "#ifdef CONFIG_RANDOMIZE_BASE\n\n/* interface for exporting attributes */", "#ifdef CONFIG_QCOM_DLOAD_MODE\n\n/* interface for exporting attributes */")
 edit("drivers/power/reset/msm-poweroff.c", "#if defined(CONFIG_RANDOMIZE_BASE) && defined(CONFIG_QCOM_DLOAD_MODE)\nstatic ssize_t attr_show", "#ifdef CONFIG_QCOM_DLOAD_MODE\nstatic ssize_t attr_show")
 edit("drivers/power/reset/msm-poweroff.c", "#endif /* CONFIG_RANDOMIZE_BASE */\n\nstatic int msm_reboot_call", "#endif /* CONFIG_QCOM_DLOAD_MODE */\n\nstatic int msm_reboot_call")
-# M17c: primary CPU checkpoints using only the already reserved Samsung
-# ramoops console record. Do not import Samsung's ARM64 entry implementation.
-# Keep graphics enabled as in M17a; markers are a diagnostic-only source edit.
-# The pre-MMU writes are guarded by physical base, EL, MMU/cache state and
-# FDT-pointer proximity. They overwrite only the first 20 bytes of the
-# console record, not the panic, ftrace or pmsg records.
-p = root / "arch/arm64/kernel/head.S"
-s = p.read_text()
-macro = r"""
-	.macro gts4l_m17c_checkpoint stage, fdtreg
-	/* Do not touch boot arguments, callee-saved registers, SP or LR. */
-	mrs	x9, CurrentEL
-	cmp	x9, #8
-	b.eq	91f
-	cmp	x9, #4
-	b.ne	99f
-	mrs	x9, sctlr_el1
-	b	92f
-91:	mrs	x9, sctlr_el2
-92:	tbnz	x9, #0, 99f		// MMU on: no physical access
-	tbnz	x9, #2, 99f		// data cache on: no physical access
-	adrp	x9, __PHYS_OFFSET
-	mov	x10, #0x80000000
-	cmp	x9, x10
-	b.ne	99f
-	/* Refuse if the FDT pointer is near the reserved console area. */
-	mov	x10, #0x84d00000
-	cmp	\fdtreg, x10
-	b.lo	93f
-	mov	x10, #0x85000000
-	cmp	\fdtreg, x10
-	b.lo	99f
-93:	movz	x9, #0x84f4, lsl #16
-	str	wzr, [x9]		// invalidate header during update
-	mov	w10, #8
-	str	w10, [x9, #4]		// ring start
-	str	w10, [x9, #8]		// ring size
-	movz	w10, #0x314d
-	movk	w10, #0x4337, lsl #16	// M17C
-	str	w10, [x9, #12]
-	movz	w10, #0x303a
-	movk	w10, #(0x0a30 + \stage), lsl #16	// :0N newline
-	str	w10, [x9, #16]
-	dsb	sy
-	movz	w10, #0x4244
-	movk	w10, #0x4347, lsl #16	// DBGC
-	str	w10, [x9]
-	dsb	sy
-99:
-	.endm
-"""
-def m17c_replace(old,new):
-    global s
-    assert s.count(old)==1,(old,s.count(old))
-    s=s.replace(old,new,1)
-m17c_replace("ENTRY(stext)\n\tbl\tpreserve_boot_args",macro+"\nENTRY(stext)\n\tgts4l_m17c_checkpoint 1, x0\n\tbl\tpreserve_boot_args\n\tgts4l_m17c_checkpoint 2, x21")
-m17c_replace("\tbl\tel2_setup\t\t\t// Drop to EL1, w0=cpu_boot_mode\n\tadrp\tx23", "\tbl\tel2_setup\t\t\t// Drop to EL1, w0=cpu_boot_mode\n\tgts4l_m17c_checkpoint 3, x21\n\tadrp\tx23")
-m17c_replace("\tbl\t__create_page_tables\n\t/*", "\tbl\t__create_page_tables\n\tgts4l_m17c_checkpoint 4, x21\n\t/*")
-m17c_replace("\tbl\t__cpu_setup\t\t\t// initialise processor\n\tb\t__primary_switch", "\tbl\t__cpu_setup\t\t\t// initialise processor\n\tgts4l_m17c_checkpoint 5, x21\n\tb\t__primary_switch")
-p.write_text(s)
-# After MMU enable, use the native early mapping facility rather than
-# physical addressing. Continue only if the immediately preceding marker
-# is intact; this avoids overwriting unrelated previous console records.
-p = root / "arch/arm64/kernel/setup.c"
-s = p.read_text()
-m17c_replace("#include <asm/mmu_context.h>", "#include <asm/mmu_context.h>\n#include <asm/early_ioremap.h>")
-m17c_replace("void __init setup_arch(char **cmdline_p)\n{",r"""
-static void __init gts4l_m17c_checkpoint(unsigned int stage)
-{
-	u32 *p = early_memremap(0x84f40000, 20);
-	u32 previous = 0x0a30303a | ((stage - 1) << 16);
-
-	if (!p)
-		return;
-	if (READ_ONCE(p[0]) == 0x43474244 &&
-	    READ_ONCE(p[1]) == 8 && READ_ONCE(p[2]) == 8 &&
-	    READ_ONCE(p[3]) == 0x4337314d &&
-	    READ_ONCE(p[4]) == previous) {
-		WRITE_ONCE(p[4], 0x0a30303a | (stage << 16));
-		__flush_dcache_area(p, 20);
-		dsb(sy);
-	}
-	early_memunmap(p, 20);
-}
-
-void __init setup_arch(char **cmdline_p)
-{""")
-m17c_replace("\tearly_ioremap_init();\n\n\tsetup_machine_fdt(__fdt_pointer);", "\tearly_ioremap_init();\n\tgts4l_m17c_checkpoint(6);\n\n\tsetup_machine_fdt(__fdt_pointer);\n\tgts4l_m17c_checkpoint(7);")
-m17c_replace("\tarm64_memblock_init();\n\n\tpaging_init();", "\tarm64_memblock_init();\n\tgts4l_m17c_checkpoint(8);\n\n\tpaging_init();\n\tgts4l_m17c_checkpoint(9);")
-p.write_text(s)
+# M17d: restore the M17a entry code and test only the original Samsung
+# non-PROCA image header convention. Do not add PROCA/TEE code.
+edit("arch/arm64/kernel/head.S", "\t.quad\t0\t\t\t\t// reserved\n\t.quad\t0\t\t\t\t// reserved\n\t.quad\t0\t\t\t\t// reserved\n\t.ascii\t\"ARM\\x64\"", "\t.quad\t0\t\t\t\t// reserved\n\t.quad\t0xecefecef\t\t\t// Samsung non-PROCA image marker\n\t.quad\t0\t\t\t\t// reserved\n\t.ascii\t\"ARM\\x64\"")
 # QDSS gadget belongs to the existing endpoint owner.
 edit("drivers/usb/gadget/function/u_qdss.c", "struct f_qdss *qdss = data_ep->driver_data;", "struct f_qdss *qdss = data_ep->driver_data;\n\tstruct usb_gadget *gadget = qdss->gadget;")
 edit("drivers/usb/gadget/function/u_qdss.c", "struct f_qdss *qdss = ep->driver_data;\n\tint res = 0;", "struct f_qdss *qdss = ep->driver_data;\n\tstruct usb_gadget *gadget = qdss->gadget;\n\tint res = 0;")
@@ -6393,7 +6306,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m17c"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m17d"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -8570,34 +8483,36 @@ PY
 cat > "$dest/M16B1-BOOT-GATE.txt" <<'EOF'
 NOT FLASHABLE. Device-specific offline tool validates the verified 64 MiB boot backup, original v0 header, kernel/ramdisk hashes, AVB footer bounds and candidate checksum. Prints original and candidate DTB identity cells plus AVB algorithm type. Optional explicit reconstruction writes only an unsealed body with verified legacy SHA1 boot ID convention. No footer reuse, AVB signing, vbmeta alteration, boot partition writes or installer. Actual original backup not available to CI; device-specific validation must run on host. Confirm live board IDs, original AVB metadata, independently usable recovery path and hardware safety before creating a flashable test image.
 EOF
-# M17c: check the actual image's ARM64 header and expected physical extent.
-# The physical marker must not overlap the decompressed kernel/BSS.
-python3 - "$dest" <<'PY'
+# M17d: prove the header-only source modification and emitted image fields.
+python3 - "$donor" "$samsung" "$dest" <<'PY'
 from pathlib import Path
-import gzip,struct,sys
-d=Path(sys.argv[1])
+import gzip,struct,subprocess,sys
+root,old,d=map(Path,sys.argv[1:])
+p="arch/arm64/kernel/head.S"
+base=subprocess.check_output(["git","-C",str(root),"show","HEAD:"+p],text=True)
+actual=(root/p).read_text()
+marker="\t.quad\t0xecefecef\t\t\t// Samsung non-PROCA image marker"
+assert actual.count(marker)==1
+assert actual.replace(marker,"\t.quad\t0\t\t\t\t// reserved")==base
+assert (root/"arch/arm64/kernel/setup.c").read_text()==subprocess.check_output(["git","-C",str(root),"show","HEAD:arch/arm64/kernel/setup.c"],text=True)
+original=(old/p).read_text()
+assert ".quad\t0xecefecef\t\t\t// Magic number for proca ta" in original
+assert "#ifdef CONFIG_PROCA" in original
 raw=gzip.decompress((d/"Image.gz").read_bytes())
-assert raw[56:60]==b"ARM\x64"
-off,size,flags=struct.unpack_from("<QQQ",raw,8)
-assert off==0x80000,(hex(off),"unexpected TEXT_OFFSET")
-assert size>=len(raw),(size,len(raw))
-assert flags==0xa,hex(flags)
-assert 0x80000000+off+size<=0x84f00000,("kernel extent overlaps logging region",hex(size))
-(d/"m17c-image-layout.txt").write_text("Expected physical base 0x80000000\nARM64 text offset 0x%x\nImage size 0x%x\nFlags 0x%x\nExpected kernel extent end 0x%x\nRamoops console record 0x84f40000\n"%(off,size,flags,0x80000000+off+size))
-print("M17c expected image extent gate PASSED",hex(0x80000000+off+size))
+branch,res0=struct.unpack_from("<II",raw,0)
+off,size,flags,res1,res2,res3=struct.unpack_from("<6Q",raw,8)
+assert branch&0xfc000000==0x14000000 and res0==0
+target=(branch&0x03ffffff)*4
+assert 64<=target<len(raw)
+assert off==0x80000 and size>=len(raw) and flags==0xa
+assert (res1,res2,res3)==(0,0xecefecef,0)
+assert raw[56:64]==b"ARM\x64\x00\x00\x00\x00"
+assert 0x80000000+off+size<=0x84f00000
+(d/"m17d-arm64-header.txt").write_text("Header: "+raw[:64].hex(" ")+"\nDecompressed bytes: "+str(len(raw))+"\nEntry branch target: "+hex(target)+"\nText offset: "+hex(off)+"\nRuntime image size: "+hex(size)+"\nFlags: "+hex(flags)+"\nReserved 2: "+hex(res2)+"\n")
+print("M17d ARM64 header gate PASSED: Samsung non-PROCA marker at offset 0x28; native startup otherwise unchanged")
 PY
-cat > "$dest/M17C-EARLY-CHECKPOINTS.txt" <<'EOF'
-NOT FLASHABLE AS DELIVERED. M17a and M17b both hung at the Samsung splash with no ADB. Re-enable all primary display/GPU initcalls; retain M17a KASLR-off and logging. Diagnostic only: ARM64 head.S writes one eight-byte text checkpoint and the normal DBGC header into the first 20 bytes of the pre-existing ramoops console record at 0x84f40000. Physical writes only with expected 0x80000000 kernel base, EL1/EL2, MMU/data cache off and FDT pointer not near the record. C checkpoints use early_memremap and update only the previous valid checkpoint. All three DTBs retain the known 1 MiB original ramoops layout. This deliberately replaces old console record metadata/data prefix; do not use for production. It assumes the original physical memory layout and reset retention; a missing marker is inconclusive. No firmware, bootloader, watchdog, thermal, memory management, or other driver changes. The last retained marker identifies the latest completed checkpoint, not necessarily the exact failing instruction. Recovery may overwrite or lose the record; retrieve pstore immediately. Marker progression:
-01 primary entry
-02 boot args preserved
-03 EL setup returned
-04 initial page tables created
-05 CPU setup returned, before MMU switch
-06 setup_arch early fixmap and early_ioremap initialized (MMU on)
-07 FDT setup returned
-08 arm64_memblock_init returned
-09 paging_init returned
-If normal ramoops later registers, ordinary console messages may supersede the marker.
+cat > "$dest/M17D-HEADER-GATE.txt" <<'EOF'
+NOT FLASHABLE AS DELIVERED. Working original SM-T830 boot image has ARM64 text offset 0x80000, flags 0xa, reserved field at offset 0x28 = 0xecefecef; M17c had zero in this field. Original Samsung head.S explicitly emits that magic when CONFIG_PROCA is not enabled. Test the original marker only; no PROCA implementation, secure-world calls, firmware or bootloader changes. Remove M17c physical and early mapping checkpoints entirely. Restore M17a configuration, graphics enabled, KASLR off, verbose initcall logging, with unique M17d release suffix. Compile-time gate checks head.S differs from pinned donor by precisely one header data line, setup.c matches donor, and emitted header fields match expected values. This is a compatibility hypothesis, not proof that bootloader consumes the marker. Persistent RAM logging was unavailable during previous trial. Preserve recovery and original rollback boot image.
 EOF
-# No AK3 installer or flashable boot image is produced at M17c.
+# No AK3 installer or flashable boot image is produced at M17d.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
