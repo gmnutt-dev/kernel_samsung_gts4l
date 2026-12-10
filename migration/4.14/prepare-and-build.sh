@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M13b\nstatus=MSM8998 DisplayPort PLL CCF hardware port trial, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M13c\nstatus=MSM8998 HDMI PLL CCF hardware port trial, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -1740,6 +1740,146 @@ for lane,link_rate,crypto in [(1620000,162000,101250),(2700000,270000,168750),(5
     assert lane//5//2==link_rate and lane//5*5//16==crypto
 print("M13b original MSM8998 DP register programming ported; 19 PHY offsets differ; /5 link and crypto arithmetic verified")
 PY
+# M13c: retain the MSM8998 HDMI PLL arithmetic and register sequences.
+# The original 8998 binding selects the 3.3 variant (a PHY programming
+# variant, not permission to change any external regulator voltage).
+python3 - "$donor" "$samsung" <<'PY'
+from pathlib import Path
+import sys,re
+root,old=map(Path,sys.argv[1:])
+native=root/"drivers/clk/qcom/mdss"
+legacy=old/"drivers/clk/msm/mdss"
+original=(legacy/"mdss-hdmi-pll-8998.c").read_text()
+oldparser=(legacy/"mdss-pll.c").read_text()
+assert re.search(r'!strcmp\(compatible_stream, "qcom,mdss_hdmi_pll_8998"\)\)\s*\{\s*pll_res->pll_interface_type = MDSS_HDMI_PLL_8998_3_3;',oldparser)
+assert re.search(r'case MDSS_HDMI_PLL_8998_3_3:\s*rc = hdmi_8998_3p3_pll_clock_register',oldparser)
+# The donor already has the equivalent hdmi_pll_vco_clk state with clk_hw.
+# Retain all arithmetic and hardware functions, translate only their API.
+s=original[:original.index("static enum handoff hdmi_8998_vco_handoff(")]
+for header in ("linux/clk/msm-clk-provider.h","linux/clk/msm-clk.h","linux/clk/msm-clock-generic.h","dt-bindings/clock/msm-clocks-8998.h"):
+    a="#include <"+header+">\n";assert s.count(a)==1;s=s.replace(a,"")
+s=s.replace("#include <linux/math64.h>","#include <linux/math64.h>\n#include <linux/clk.h>\n#include <linux/clk-provider.h>\n#include <linux/of.h>\n#include <linux/platform_device.h>")
+s=s.replace("struct clk *c","struct clk_hw *c").replace("to_hdmi_vco_clk(c)","to_hdmi_vco_clk_hw(c)")
+# Make reference frequency integral; the original uses an unnecessary
+# floating constant in otherwise integer register arithmetic.
+assert s.count("#define HDMI_REF_CLOCK_HZ\t\t\t(HDMI_REF_CLOCK_MHZ * 1000000)")==1
+s=s.replace("#define HDMI_REF_CLOCK_HZ\t\t\t(HDMI_REF_CLOCK_MHZ * 1000000)","#define HDMI_REF_CLOCK_HZ\t\t\t19200000ULL")
+# Reject invalid or unset rate before the original divider's divisions.
+a="\tbclk = rate * HDMI_BIT_CLK_TO_PIX_CLK_RATIO;"
+assert s.count(a)==1
+s=s.replace(a,"\tif (rate < HDMI_VCO_MIN_RATE_HZ || rate > HDMI_VCO_MAX_RATE_HZ)\n\t\treturn -EINVAL;\n\n"+a)
+# Do not use the legacy arbitrary fallback if the divider search fails.
+a="static void hdmi_8998_get_div("
+assert s.count(a)==1;s=s.replace(a,"static int hdmi_8998_get_div(")
+a="\t\t\t/* set to default values */"
+i=s.index(a);j=s.index("\n\t\t}",i)
+s=s[:i]+'\t\t\tpr_err("No valid PLL divider for pixel rate %lu\\n", pclk);\n\t\t\treturn -EINVAL;'+s[j:]
+a="\tcfg->tx_band = found_tx_band_sel;\n}"
+assert s.count(a)==1;s=s.replace(a,"\tcfg->tx_band = found_tx_band_sel;\n\treturn 0;\n}")
+a="\thdmi_8998_get_div(cfg, rate);"
+assert s.count(a)==1;s=s.replace(a,"\trc = hdmi_8998_get_div(cfg, rate);\n\tif (rc)\n\t\treturn rc;")
+a="\thdmi_8998_get_div(&cfg, pixel_clk);"
+assert s.count(a)==1;s=s.replace(a,"\tif (pixel_clk < HDMI_VCO_MIN_RATE_HZ || pixel_clk > HDMI_VCO_MAX_RATE_HZ ||\n\t    hdmi_8998_get_div(&cfg, pixel_clk))\n\t\treturn -EINVAL;")
+# Atomic updates are retained only within the same divider configuration.
+# Compare old and new derived divider and transmitter settings.
+a="\t\t\tif (abs(rate - vco->rate) < range_limit)\n\t\t\t\tatomic_update = true;"
+assert s.count(a)==1
+s=s.replace(a,'''			if ((rate > vco->rate ? rate - vco->rate : vco->rate - rate) < range_limit) {
+				struct hdmi_8998_reg_cfg old_cfg = {0}, new_cfg = {0};
+
+				if (!hdmi_8998_config_phy(vco->rate, &old_cfg, ver) &&
+				    !hdmi_8998_config_phy(rate, &new_cfg, ver) &&
+				    old_cfg.hsclk_sel == new_cfg.hsclk_sel &&
+				    old_cfg.tx_band == new_cfg.tx_band) {
+					/* A fractional-only update must not change any
+					 * other programmed field, including analog tuning. */
+					old_cfg.dec_start_mode0 = new_cfg.dec_start_mode0;
+					old_cfg.div_frac_start1_mode0 = new_cfg.div_frac_start1_mode0;
+					old_cfg.div_frac_start2_mode0 = new_cfg.div_frac_start2_mode0;
+					old_cfg.div_frac_start3_mode0 = new_cfg.div_frac_start3_mode0;
+					old_cfg.vco_freq = new_cfg.vco_freq;
+					if (!memcmp(&old_cfg, &new_cfg, sizeof(old_cfg)))
+						atomic_update = true;
+				}
+			}''')
+# Keep the actual prepare/unprepare resource lifetime and reprogram after
+# a power cycle. Refuse prepare if no valid rate has ever been requested.
+a="\tif (!vco->rate_set && vco->rate) {"
+assert s.count(a)==1;s=s.replace(a,"\tif (!vco->rate) {\n\t\trc = -EINVAL;\n\t\tgoto error;\n\t}\n\tif (!vco->rate_set) {")
+a="error:\n\tif (rc)\n\t\tmdss_pll_resource_enable(io, false);"
+assert s.count(a)==1
+s=s.replace(a,"error:\n\tif (rc) {\n\t\t_W(io->phy_base, PHY_PD_CTL, 0);\n\t\twmb();\n\t\tio->pll_on = false;\n\t\tvco->rate_set = false;\n\t\tmdss_pll_resource_enable(io, false);\n\t}")
+s+=r'''
+/* Original 8998 binding selected HDMI_VERSION_8998_3_3. */
+static int gts4l_hdmi_set_rate(struct clk_hw *hw, unsigned long rate,
+                              unsigned long parent_rate)
+{
+	return hdmi_8998_vco_set_rate(hw, rate, HDMI_VERSION_8998_3_3);
+}
+static long gts4l_hdmi_round_rate(struct clk_hw *hw, unsigned long rate,
+                                 unsigned long *parent_rate)
+{
+	return hdmi_8998_vco_round_rate(hw, rate);
+}
+static unsigned long gts4l_hdmi_recalc_rate(struct clk_hw *hw,
+                                            unsigned long parent_rate)
+{
+	/* The legacy driver did not implement hardware rate readback. */
+	return to_hdmi_vco_clk_hw(hw)->rate;
+}
+static int gts4l_hdmi_prepare(struct clk_hw *hw)
+{
+	return hdmi_8998_vco_prepare(hw, HDMI_VERSION_8998_3_3);
+}
+static const struct clk_ops gts4l_hdmi_ops = {
+	.set_rate = gts4l_hdmi_set_rate,
+	.round_rate = gts4l_hdmi_round_rate,
+	.recalc_rate = gts4l_hdmi_recalc_rate,
+	.prepare = gts4l_hdmi_prepare,
+	.unprepare = hdmi_8998_vco_unprepare,
+};
+static struct hdmi_pll_vco_clk gts4l_hdmi = {
+	.min_rate = HDMI_VCO_MIN_RATE_HZ,
+	.max_rate = HDMI_VCO_MAX_RATE_HZ,
+	.hw.init = &(struct clk_init_data) {
+		.name = "hdmipll",
+		.ops = &gts4l_hdmi_ops,
+	},
+};
+static struct clk_hw *gts4l_hdmi_get(struct of_phandle_args *spec, void *data)
+{
+	if (spec->args_count != 1 || spec->args[0] != 0xbb7dc20d)
+		return ERR_PTR(-EINVAL);
+	return &gts4l_hdmi.hw;
+}
+int gts4l_hdmi_clock_register(struct platform_device *pdev,
+                              struct mdss_pll_resources *res)
+{
+	int rc;
+	if (!res || !res->pll_base || !res->phy_base)
+		return -EINVAL;
+	gts4l_hdmi.priv = res;
+	rc = devm_clk_hw_register(&pdev->dev, &gts4l_hdmi.hw);
+	if (rc)
+		return rc;
+	return devm_of_clk_add_hw_provider(&pdev->dev, gts4l_hdmi_get, res);
+}
+'''
+assert not re.search(r"\b(?:to_hdmi_vco_clk|CLK_INIT|enum handoff|struct clk_lookup)\b",s)
+(native/"gts4l-hdmi-8998.c").write_text(s)
+mk=native/"Makefile"
+mk.write_text(mk.read_text()+"\nobj-$(CONFIG_QCOM_MDSS_PLL) += gts4l-hdmi-8998.o\n")
+def edit(p,a,b):
+    s=p.read_text();assert s.count(a)==1,(p,a,s.count(a));p.write_text(s.replace(a,b))
+edit(native/"mdss-pll.h","\tMDSS_HDMI_PLL_28LPM,","\tMDSS_HDMI_PLL_28LPM,\n\tMDSS_HDMI_PLL_GTS4L_8998,")
+edit(native/"mdss-hdmi-pll.h","int hdmi_pll_clock_register_28lpm(","int gts4l_hdmi_clock_register(struct platform_device *pdev,\n\t\t\t\tstruct mdss_pll_resources *res);\n\nint hdmi_pll_clock_register_28lpm(")
+p=native/"mdss-pll.c"
+edit(p,'\telse if (!strcmp(compatible_stream, "qcom,mdss_hdmi_pll_28lpm"))',
+       '\telse if (!strcmp(compatible_stream, "samsung,gts4l-mdss-hdmi-pll-8998"))\n\t\tpll_res->pll_interface_type = MDSS_HDMI_PLL_GTS4L_8998;\n\telse if (!strcmp(compatible_stream, "qcom,mdss_hdmi_pll_28lpm"))')
+edit(p,"\tcase MDSS_HDMI_PLL_28LPM:","\tcase MDSS_HDMI_PLL_GTS4L_8998:\n\t\trc = gts4l_hdmi_clock_register(pdev, pll_res);\n\t\tbreak;\n\tcase MDSS_HDMI_PLL_28LPM:")
+edit(p,'\t{.compatible = "qcom,mdss_hdmi_pll_28lpm"},','\t{.compatible = "samsung,gts4l-mdss-hdmi-pll-8998"},\n\t{.compatible = "qcom,mdss_hdmi_pll_28lpm"},')
+print("M13c Samsung HDMI 8998 PLL CCF port, original 3.3 programming variant, 25-600 MHz limits")
+PY
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
 config SEC_GTS4LWIFI_PROJECT
@@ -1873,7 +2013,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m13b"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m13c"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -2573,6 +2713,51 @@ for dtb in sorted(dest.glob("*.dtb")):
         subprocess.run(["dtc","-I","dts","-O","dtb","-o",str(dtb),str(target)],stderr=err,check=True)
     assert parse(dtb)==final13b,(dtb,"M13b DT roundtrip changed properties")
     print("M13b",dtb.name,"MSM8998 DP provider activated;",len(refsdp),"references; original PHY resources retained")
+    # HDMI uses its original PLL and PHY ranges and supply constraints.
+    hp=final13b[hdmi];hdmih=cells(hp["phandle"])[0]
+    assert hp["reg-names"]==b"pll_base\0phy_base\0gdsc_base\0"
+    assert hp["clock-names"]==b"iface_clk\0ref_clk\0ref_clk_src\0"
+    assert cells(hp["#clock-cells"])==[1]
+    for name in ("gdsc-supply","vdda-pll-supply","vdda-phy-supply"):
+        assert cells(hp[name])[0] in hh
+    supply=hdmi+"/qcom,platform-supply-entries"
+    assert cells(final13b[supply]["#address-cells"])==[1]
+    assert cells(final13b[supply]["#size-cells"])==[0]
+    for i,name,uv,on,off in [(0,"gdsc",0,0,0),(1,"vdda-pll",1200000,14200,1),(2,"vdda-phy",1800000,13100,4)]:
+        sp=final13b[supply+"/qcom,platform-supply-entry@"+str(i)]
+        assert cells(sp["reg"])==[i] and sp["qcom,supply-name"]==name.encode()+b"\0"
+        for key,value in [("min-voltage",uv),("max-voltage",uv),("enable-load",on),("disable-load",off)]:
+            assert cells(sp["qcom,supply-"+key])==[value],(dtb,name,key)
+    assert '"hdmipll"' in (root/"drivers/clk/qcom/mmcc-msm8998.c").read_text()
+    # The highest original lane-3 TX register is inside the PLL mapping.
+    assert 3*0x200+0x400+0x2c+4<=cells(hp["reg"])[1]
+    refshdmi=[]
+    for path,props in final13b.items():
+        for prop in ("clocks","assigned-clocks","assigned-clock-parents"):
+            if prop not in props:continue
+            aa=cells(props[prop]);i=0
+            while i<len(aa):
+                h=aa[i];i+=1
+                if not h:continue
+                width=cells(final13b[hh[h]]["#clock-cells"])[0]
+                assert i+width<=len(aa),(dtb,path,prop)
+                if h==hdmih:
+                    assert width==1 and aa[i]==0xbb7dc20d,(dtb,path,prop,aa[i])
+                    refshdmi.append((path,prop,hex(aa[i]),"hdmipll",active12(path)))
+                i+=width
+    assert refshdmi and any(x[0]==mm for x in refshdmi)
+    put(hdmi,"compatible","samsung,gts4l-mdss-hdmi-pll-8998",typ="s")
+    final13c=parse(dtb)
+    assert all(final13c[p]==v for p,v in final13b.items() if p!=hdmi)
+    assert {k:v for k,v in final13c[hdmi].items() if k!="compatible"}=={k:v for k,v in hp.items() if k!="compatible"}
+    with (dest/(dtb.stem+".m13c-hdmi-references.tsv")).open("w") as f:
+        w=csv.writer(f,delimiter="\t",lineterminator="\n")
+        w.writerow(["consumer","property","original_hash","native_clock","active"]);w.writerows(refshdmi)
+    with (dest/(dtb.stem+".m13c.dtc.log")).open("w") as err:
+        subprocess.run(["dtc","-I","dtb","-O","dts","-o",str(target),str(dtb)],stderr=err,check=True)
+        subprocess.run(["dtc","-I","dts","-O","dtb","-o",str(dtb),str(target)],stderr=err,check=True)
+    assert parse(dtb)==final13c,(dtb,"M13c DT roundtrip changed properties")
+    print("M13c",dtb.name,"MSM8998 HDMI provider activated;",len(refshdmi),"references; original three supply entries retained")
     print("M11",dtb.name,"redirects",len(m11changes),"unmapped activated-provider references",len(m11unmapped),"active",sum(x[3].startswith("ACTIVE") for x in m11unmapped))
 
     report.extend((dtb.name,*x) for x in changes)
@@ -2601,6 +2786,9 @@ NOT FLASHABLE. M13a integrates only the board-specific LNBB2 audio wrapper using
 EOF
 cat > "$dest/M13B-BOOT-GATE.txt" <<'EOF'
 NOT FLASHABLE. M13b ports original Samsung MSM8998 DP register programming and PHY-relative lane offsets into a CCF provider. Native /5 link and /2,/4 pixel clocks retain legacy hashes. The MMCC DP pixel clock uses donor DP-specific operations instead of generic table-based ops. No unsupported 8.1 Gbps mode. All original DP resources and supply references retained. DP PLL resource lifetime, CCF handoff, pixel fractional rate and physical link training remain unvalidated. HDMI still lacks its real provider. Battery/thermal and Android runtime remain blockers.
+EOF
+cat > "$dest/M13C-BOOT-GATE.txt" <<'EOF'
+NOT FLASHABLE. M13c ports original MSM8998 HDMI PLL arithmetic and register programming into CCF using Samsung's original 3.3 PHY programming variant (not a regulator-voltage setting). Retains original 25-600 MHz rate bounds, GDSC and 1.2/1.8 V supplies, MMIO and consumer hash. Invalid divider selection returns an error instead of arbitrary fallback. Atomic updates restricted to fractional-only changes. Original hardware rate readback was not implemented and no bootloader handoff state is fabricated. Physical HDMI/DP link operation, MMCC clock probe ordering, regulator lifetime, battery/thermal and Android ABI remain unverified.
 EOF
 # Refresh source manifest to include the actual activated DTS files.
 git add -A
@@ -2667,5 +2855,5 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M13b.
+# No AK3 installer or boot image is produced at M13c.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
