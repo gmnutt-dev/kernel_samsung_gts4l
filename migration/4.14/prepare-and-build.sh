@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M2: reproducible Samsung hardware graft onto the OnePlus CAF 4.14 kernel.
+# M3: reproducible Samsung hardware graft onto the OnePlus CAF 4.14 kernel.
 # Never flash this integration trial: compiling is not proof of board compatibility.
 set -euo pipefail
 dest="$(realpath "$1")"
@@ -445,6 +445,118 @@ p.write_text(s)
 # Remaining POC/clock, broadcast handling, ESD, xlog and panel power/brightness
 # hook reconciliation are intentionally NOT replaced by dummy callbacks.
 PY
+# M3: reconcile power-supply extensions and optional display diagnostics.
+python3 - "$donor" <<'PY'
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+def edit(path, old, new):
+    p = root / path
+    s = p.read_text()
+    assert s.count(old) == 1, (path, old, s.count(old))
+    p.write_text(s.replace(old, new))
+def replace_function(path, start, next_marker, body):
+    p = root / path
+    s = p.read_text()
+    a = s.index(start)
+    b = s.index(next_marker, a)
+    brace = s.index("{", a, b)
+    p.write_text(s[:brace] + "{\n" + body + "\n}\n\n" + s[b:])
+h = "include/linux/power_supply.h"
+sysfs = "drivers/power/supply/power_supply_sysfs.c"
+# Add numeric properties before the string range, paired with attributes.
+props = ["CHARGE_OTG_CONTROL", "CHARGE_UNO_CONTROL", "AFC_CHARGER_MODE",
+         "FILTER_CFG", "CHARGE_POWERED_OTG_CONTROL"]
+edit(h, "\tPOWER_SUPPLY_PROP_POWER_DESIGN,", "\tPOWER_SUPPLY_PROP_POWER_DESIGN,\n" +
+     "\n".join("\tPOWER_SUPPLY_PROP_" + x + "," for x in props))
+edit(sysfs, "\tPOWER_SUPPLY_ATTR(power_design),", "\tPOWER_SUPPLY_ATTR(power_design),\n" +
+     "\n".join("\tPOWER_SUPPLY_ATTR(" + x.lower() + ")," for x in props))
+# Fix M2's missing comma before designated health initializers.
+edit(sysfs, '"Warm", "Cool", "Hot"\n', '"Warm", "Cool", "Hot",\n')
+edit(h, "\tPOWER_SUPPLY_CHARGE_TYPE_TAPER,", "\tPOWER_SUPPLY_CHARGE_TYPE_TAPER,\n\tPOWER_SUPPLY_CHARGE_TYPE_SLOW,")
+edit(sysfs, '"Unknown", "N/A", "Trickle", "Fast", "Taper"', '"Unknown", "N/A", "Trickle", "Fast", "Taper", "Slow"')
+# Preserve Samsung's numeric cable IDs from the board DT; move donor-only
+# DASH after the Samsung range. Donor driver references are symbolic;
+# raw integer consumers still need review before any hardware testing.
+edit(h, "\tPOWER_SUPPLY_TYPE_DASH,", "\tPOWER_SUPPLY_TYPE_POWER_SHARING,\n\tPOWER_SUPPLY_TYPE_OTG,\n\tPOWER_SUPPLY_TYPE_POGO,\n\tPOWER_SUPPLY_TYPE_DASH,\n\tPOWER_SUPPLY_TYPE_MAX,")
+# Existing donor type string table is not in enum order. Use designated
+# indices so Samsung and Qualcomm types cannot be silently mislabeled.
+p = root / sysfs
+s = p.read_text()
+a = s.index("static const char * const power_supply_type_text[] = {")
+b = s.index("};", a) + 2
+types = [("UNKNOWN","Unknown"),("BATTERY","Battery"),("UPS","UPS"),("MAINS","Mains"),
+         ("USB","USB"),("USB_DCP","USB_DCP"),("USB_CDP","USB_CDP"),("USB_ACA","USB_ACA"),
+         ("USB_HVDCP","USB_HVDCP"),("USB_HVDCP_3","USB_HVDCP_3"),("USB_PD","USB_PD"),
+         ("WIRELESS","Wireless"),("USB_FLOAT","USB_FLOAT"),("BMS","BMS"),
+         ("PARALLEL","Parallel"),("MAIN","Main"),("WIPOWER","Wipower"),("TYPEC","USB_C"),
+         ("UFP","USB_C_UFP"),("DFP","USB_C_DFP"),("POWER_SHARING","Power Sharing"),
+         ("OTG","OTG"),("POGO","POGO"),("DASH","DASH")]
+s = s[:a] + "static const char * const power_supply_type_text[] = {\n" + \
+    "\n".join('\t[POWER_SUPPLY_TYPE_%s] = "%s",' % pair for pair in types) + "\n};" + s[b:]
+p.write_text(s)
+# Samsung private extended-property enum intentionally shares the numeric
+# property namespace. Explicitly convert at its existing dispatch boundary.
+edit("drivers/battery_v2/include/sec_charging_common.h",
+     "psy->desc->function##_property(psy, (property), &(value));",
+     "psy->desc->function##_property(psy, (enum power_supply_property)(property), &(value));")
+edit("drivers/usb/notify/usblog_proc_notify.c", "#include <linux/time.h>",
+     "#include <linux/time.h>\n#include <linux/sched/clock.h>")
+# Optional display factory controls depend on the old bus/clock voting and
+# power-cycle path. Do not perform an unbalanced vote or fake success.
+sys = "drivers/video/fbdev/msm/samsung/ss_dsi_panel_sysfs.c"
+replace_function(sys, "static ssize_t gct_store(", "static ssize_t mdss_samsung_irc_show(",
+    '\t/* Factory GCT requires a verified POC performance-vote port. */\n\treturn -EOPNOTSUPP;')
+replace_function(sys, "static ssize_t mdss_samsung_mipi_clk_store(", "static DEVICE_ATTR(lcd_type,",
+    '\t/* Manual clock override requires donor PHY and panel reset reconciliation. */\n\treturn -EOPNOTSUPP;')
+# Keep timeout diagnostics in RAM instead of writing a Samsung-specific
+# debug partition whose layout and backend are not ported. The DPUI
+# notifier can still consume the counters if enabled.
+p = root / "drivers/video/fbdev/msm/samsung/ss_dsi_panel_debug.c"
+s = p.read_text()
+a = s.index("static bool ss_read_debug_partition(")
+b = s.index("#ifdef CONFIG_DISPLAY_USE_INFO", a)
+s = s[:a] + """
+#define GTS4L_FTOUT_NAME 64
+struct gts4l_lcd_debug {
+    struct { u32 count; char name[GTS4L_FTOUT_NAME]; } ftout;
+};
+static DEFINE_SPINLOCK(gts4l_ftout_lock);
+static struct gts4l_lcd_debug gts4l_ftout;
+static bool __maybe_unused ss_read_debug_partition(struct gts4l_lcd_debug *value)
+{
+    unsigned long flags;
+    spin_lock_irqsave(&gts4l_ftout_lock, flags);
+    *value = gts4l_ftout;
+    spin_unlock_irqrestore(&gts4l_ftout_lock, flags);
+    return true;
+}
+static bool __maybe_unused ss_write_debug_partition(struct gts4l_lcd_debug *value)
+{
+    unsigned long flags;
+    spin_lock_irqsave(&gts4l_ftout_lock, flags);
+    gts4l_ftout = *value;
+    spin_unlock_irqrestore(&gts4l_ftout_lock, flags);
+    return true;
+}
+void ss_inc_ftout_debug(char *name)
+{
+    unsigned long flags;
+    spin_lock_irqsave(&gts4l_ftout_lock, flags);
+    gts4l_ftout.ftout.count++;
+    strlcpy(gts4l_ftout.ftout.name, name ?: "unknown", GTS4L_FTOUT_NAME);
+    spin_unlock_irqrestore(&gts4l_ftout_lock, flags);
+}
+
+""" + s[b:]
+s = s.replace("struct lcd_debug_t", "struct gts4l_lcd_debug")
+p.write_text(s)
+# Donor xlog has private global state, not the old per-device logd member.
+# Preserve the native diagnostic policy; do not silently disable its logging.
+edit("drivers/video/fbdev/msm/samsung/ss_dsi_panel_common.c",
+     "mdd->logd.xlog_enable = 0;",
+     "/* M3: retain native 4.14 xlog policy; PBA underrun handling needs audit. */")
+PY
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
 config SEC_GTS4LWIFI_PROJECT
@@ -545,7 +657,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m2"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m3"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -576,5 +688,5 @@ make O="$out" HOSTCC="gcc -fcommon" -k -j"$jobs" Image.gz
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M2.
+# No AK3 installer or boot image is produced at M3.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config > SHA256SUMS)
