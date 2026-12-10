@@ -50,7 +50,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
-    printf 'device=SM-T830\nstage=M14d2b2b\nstatus=Native cold restriction votes and CPU policy floor trial, NOT FLASHABLE\n'
+    printf 'device=SM-T830\nstage=M14d2c1\nstatus=Guarded secure thermal reset and LMH source audit trial, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
 # Preserve and report existing-path differences for subsequent manual reconciliation.
@@ -3320,6 +3320,93 @@ print("M14d2b2b regulator release clamping verified; native cold voltage and CPU
 PY
 cc -Wall -Wextra -Werror -I"$donor/drivers/thermal" "$dest/m14d2b2b-floor-test.c" -o "$dest/m14d2b2b-floor-test"
 "$dest/m14d2b2b-floor-test" | tee "$dest/m14d2b2b-floor-test.log"
+# M14d2c1: preserve native critical shutdown even if secure reset is
+# unavailable or returns. Only audited board zones and freshly confirmed
+# critical temperatures can enter the Samsung SCM reset path.
+python3 - "$donor" "$samsung" "$dest" <<'PY'
+from pathlib import Path
+import sys,re
+root,old,dest=map(Path,sys.argv[1:])
+legacy=(old/"drivers/thermal/msm_thermal.c").read_text()
+lmh=(old/"drivers/thermal/msm_lmh_dcvs.c").read_text()
+for k,v in {"MSM_LIMITS_HIGH_THRESHOLD_VAL":85000,"MSM_LIMITS_ARM_THRESHOLD_VAL":65000,"MSM_LIMITS_LOW_THRESHOLD_OFFSET":500,"MSM_LIMITS_POLLING_DELAY_MS":10,"MSM_LIMITS_CLUSTER_0_REQ":0x179c1b04,"MSM_LIMITS_CLUSTER_1_REQ":0x179c3b04,"MSM_LIMITS_CLUSTER_0_INT_CLR":0x179ce808,"MSM_LIMITS_CLUSTER_1_INT_CLR":0x179cc808}.items():
+    m=re.search(r"^#define\s+"+k+r"\s+(\w+)",lmh,re.M)
+    assert m and int(m[1],0)==v,(k,v)
+assert "#define THERM_SECURE_BITE_CMD 8" in legacy
+assert "if (!scm_is_secure_device())" in legacy
+p=root/"drivers/thermal/thermal_core.c"
+s=p.read_text()
+a="#include <linux/of.h>"
+assert s.count(a)==1
+s=s.replace(a,a+"\n#if defined(CONFIG_SEC_GTS4LWIFI_PROJECT) && defined(CONFIG_QCOM_SCM)\n#include <soc/qcom/scm.h>\n#endif")
+a="static void handle_critical_trips(struct thermal_zone_device *tz,"
+assert s.count(a)==1
+s=s.replace(a,r'''/* Only used after the native emergency poweroff has been scheduled.
+ * Secure firmware command 1:8 is from the original Samsung kernel.
+ * A returned call is never considered proof of a thermal reset. */
+static void gts4l_try_secure_thermal_reset(struct thermal_zone_device *tz,
+					   int trip_temp)
+{
+#if defined(CONFIG_SEC_GTS4LWIFI_PROJECT) && defined(CONFIG_QCOM_SCM)
+	struct device_node *np;
+	struct scm_desc desc = {0};
+	int i, count, temp, rc;
+	const char *name;
+	bool matched = false;
+
+	if (trip_temp != 115000)
+		return;
+	np = of_find_node_by_path("/thermal-zones");
+	if (!np)
+		return;
+	if (!of_property_read_bool(np, "samsung,gts4l-secure-reset-trial"))
+		goto put;
+	count = of_property_count_strings(np, "samsung,secure-reset-zone-names");
+	if (count != 20)
+		goto put;
+	for (i = 0; i < count; i++)
+		if (!of_property_read_string_index(np,
+				"samsung,secure-reset-zone-names", i, &name) &&
+		    !strcmp(tz->type, name)) {
+			matched = true;
+			break;
+		}
+put:
+	of_node_put(np);
+	if (!matched)
+		return;
+	/* Do not invoke secure reset on stale cached temperatures. */
+	if (thermal_zone_get_temp(tz, &temp) || temp < trip_temp)
+		return;
+	if (!is_scm_armv8() || !scm_is_secure_device() ||
+	    scm_is_call_available(SCM_SVC_BOOT, 8) <= 0) {
+		dev_emerg(&tz->device, "secure thermal reset unavailable; native shutdown retained\n");
+		return;
+	}
+	desc.args[0] = 0;
+	desc.arginfo = SCM_ARGS(1);
+	dev_emerg(&tz->device, "confirmed thermal limit; requesting original secure reset\n");
+	rc = scm_call2_atomic(SCM_SIP_FNID(SCM_SVC_BOOT, 8), &desc);
+	dev_emerg(&tz->device, "secure thermal reset returned %d; native shutdown retained\n", rc);
+#endif
+}
+
+'''+a)
+a="\t\t\tthermal_emergency_poweroff();\n\t\t\torderly_poweroff(true);"
+assert s.count(a)==1
+s=s.replace(a,"\t\t\tthermal_emergency_poweroff();\n\t\t\tgts4l_try_secure_thermal_reset(tz, trip_temp);\n\t\t\torderly_poweroff(true);")
+p.write_text(s)
+# Identify native matching drivers without assuming donor filenames.
+rows=[]
+for path in sorted((root/"drivers").rglob("*.c")):
+    if not any(x in path.parts for x in ("thermal","clk","cpufreq","soc")):
+        continue
+    for i,line in enumerate(path.read_text(errors="replace").splitlines(),1):
+        if any(k in line for k in ("qcom,msm-hw-limits","qcom,legacy-lmh-enable","MSM_LIMITS_CLUSTER_0_REQ","179ce800","179CE800","SCM_SVC_LMH")):
+            rows.append(f"{path.relative_to(root)}:{i}: {line.strip()}")
+(dest/"m14d2c1-native-lmh-inventory.txt").write_text("\n".join(rows)+"\n")
+print("M14d2c1 original LMH constants verified; guarded SCM reset trial generated; LMH writes unchanged")
+PY
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
 config SEC_GTS4LWIFI_PROJECT
@@ -3451,11 +3538,12 @@ scripts/config --file "$out/.config" \
     --disable USB_DWC3_QCOM --disable USB_DWC3_OF_SIMPLE \
     --enable HWMON --enable IIO --enable REGMAP_SPMI \
     --enable THERMAL --enable THERMAL_OF --enable THERMAL_TSENS --enable HOTPLUG_CPU --enable CPU_FREQ \
+    --enable QCOM_SCM --set-val THERMAL_EMERGENCY_POWEROFF_DELAY_MS 1000 \
     --enable IKCONFIG --enable IKCONFIG_PROC --enable ZRAM \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14d2b2b"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m14d2c1"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -4509,6 +4597,40 @@ for dtb in sorted(dest.glob("*.dtb")):
         subprocess.run(["dtc","-I","dts","-O","dtb","-o",str(dtb),str(target)],stderr=err,check=True)
     assert parse(dtb)==final14d2b2b,(dtb,"M14d2b2b DT roundtrip changed properties")
     print("M14d2b2b",dtb.name,"cold controller trial: 20 original zones; DIG 256; GFX 5; CPU 1248000 kHz")
+    # Audit original cluster LMH references; no donor register ranges,
+    # algorithms or thresholds are installed in this milestone.
+    lmhs=[(p,v) for p,v in final14d2b2b.items() if b"qcom,msm-hw-limits" in v.get("compatible",b"").split(b"\0")]
+    assert len(lmhs)==2
+    lmhmap={}
+    for p,v in lmhs:
+        irq=cells(v["interrupts"])
+        assert irq in ([0,37,4],[0,38,4])
+        idx=irq[1]-37
+        assert cells(v["ss,high-thresh"])==[85000]
+        lmhmap[cells(v["phandle"])[0]]=(idx,p)
+    refs=[]
+    for p,v in final14d2b2b.items():
+        if v.get("device_type")!=b"cpu\0":
+            continue
+        mpidr=cells(v["reg"])[1]
+        idx,path=lmhmap[cells(v["qcom,lmh-dcvs"])[0]]
+        assert idx==mpidr>>8
+        refs.append((hex(mpidr),idx,path,37+idx,85000,65000,hex([0x179c1b04,0x179c3b04][idx]),hex([0x179ce808,0x179cc808][idx])))
+    assert len(refs)==8
+    with (dest/(dtb.stem+".m14d2c1-lmh.tsv")).open("w") as f:
+        w=csv.writer(f,delimiter="\t",lineterminator="\n")
+        w.writerow(["cpu_mpidr","cluster","original_node","gic_spi","high_millicelsius","arm_millicelsius","legacy_request_register","legacy_irq_clear"]);w.writerows(sorted(refs))
+    put("/thermal-zones","samsung,gts4l-secure-reset-trial")
+    put("/thermal-zones","samsung,secure-reset-zone-names",*names,typ="s")
+    final14d2c1=parse(dtb)
+    assert set(final14d2c1)==set(final14d2b2b)
+    assert all(final14d2c1[p]==v for p,v in final14d2b2b.items() if p!="/thermal-zones")
+    assert final14d2c1["/thermal-zones"]["samsung,secure-reset-zone-names"]==b"".join(n.encode()+b"\0" for n in names)
+    with (dest/(dtb.stem+".m14d2c1.dtc.log")).open("w") as err:
+        subprocess.run(["dtc","-I","dtb","-O","dts","-o",str(target),str(dtb)],stderr=err,check=True)
+        subprocess.run(["dtc","-I","dts","-O","dtb","-o",str(dtb),str(target)],stderr=err,check=True)
+    assert parse(dtb)==final14d2c1,(dtb,"M14d2c1 DT roundtrip changed properties")
+    print("M14d2c1",dtb.name,"8 LMH CPU references; 85C high/65C arm; 20 guarded secure reset zones")
     print("M11",dtb.name,"redirects",len(m11changes),"unmapped activated-provider references",len(m11unmapped),"active",sum(x[3].startswith("ACTIVE") for x in m11unmapped))
 
     report.extend((dtb.name,*x) for x in changes)
@@ -4571,6 +4693,9 @@ EOF
 cat > "$dest/M14D2B2B-BOOT-GATE.txt" <<'EOF'
 NOT FLASHABLE. Trial cold controller uses original 20 TSENS names and 5C/>10C policy, regulator consumers for DIG RPM floor 256 and GFX CPR corner 5, original release requests 0 (core clamps to 16) and 1, CPU minimum 1248000 kHz capped by current policy maximum. Failed votes retried, successful partial votes retained, CPU floor requested only after both rail requests succeed, incomplete data cannot release cold policy. Independent probe so missing cold providers do not block hotplug. No SCM reset invocation added; original native critical shutdown trial remains. Regulator provider binding/probe and actual RPM/CPR votes, CPU frequency notifier ordering/rounding and void cpufreq_update_policy result, startup unknown state, concurrency, suspend and shutdown behavior, actual sensor operation, hardware limits, PMIC alarm and ADC-TM remain boot blockers. No hardware charging or boot test authorized.
 EOF
+cat > "$dest/M14D2C1-BOOT-GATE.txt" <<'EOF'
+NOT FLASHABLE. Secure reset trial uses original SCM service 1 command 8 only for the 20 audited TSENS names, the original 115C critical threshold, a fresh confirmed critical reading, ARMv8 SCM, secure-device state and positive firmware command availability. Native emergency fallback scheduled before invocation; any return continues native orderly shutdown. 1000ms fallback is an unprofiled trial choice, not an original Samsung delay. No secure reset has been executed or tested. Samsung reset counters and debug upload bookkeeping not restored. LMH audit preserves both cluster thresholds 85C high/65C arm, interrupt and register mappings; no new LMH writes or donor ranges activated. Runtime arbitration, PMIC alarms, ADC-TM and other prior blockers remain. Do not boot.
+EOF
 # Refresh source manifest to include the actual activated DTS files.
 git add -A
 git diff --cached --stat > "$dest/source-diff-stat.txt"
@@ -4620,6 +4745,10 @@ printf 'M13c.2 section mismatch gate PASSED\n'
 # Validate the independently rebuilt binary and its embedded config.
 "${CROSS_COMPILE}readelf" -h "$out/vmlinux" > "$dest/m7-elf-header.txt"
 "${CROSS_COMPILE}nm" --defined-only "$out/vmlinux" > "$dest/m7-linked-symbols.txt"
+grep -Fxq 'CONFIG_QCOM_SCM=y' "$out/.config"
+grep -Fxq 'CONFIG_THERMAL_EMERGENCY_POWEROFF_DELAY_MS=1000' "$out/.config"
+for sym in scm_call2_atomic scm_is_call_available scm_is_secure_device; do grep -Eq "[[:space:]]${sym}$" "$dest/m7-linked-symbols.txt"; done
+printf 'M14d2c1 native SCM interfaces linked; 1000ms emergency fallback configured\n'
 grep -Fxq 'CONFIG_CPU_FREQ=y' "$out/.config"
 test -s "$out/drivers/thermal/gts4l-cold-thermal.o"
 grep -Eq '[[:space:]]gts4l_cold_work$' "$dest/m7-linked-symbols.txt"
@@ -4692,5 +4821,5 @@ PY
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M14d2b2b.
+# No AK3 installer or boot image is produced at M14d2c1.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config m7-embedded.config requested-kernel.config > SHA256SUMS)
