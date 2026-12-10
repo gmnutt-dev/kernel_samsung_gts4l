@@ -3,8 +3,8 @@
 # Never flash this integration trial: compiling is not proof of board compatibility.
 set -euo pipefail
 dest="$(realpath "$1")"
-# Keep pinned source objects, worktrees and Kbuild output on this runner.
-# Dedicated path outside the Actions checkout; never cache the artifact directory.
+# Keep pinned base repositories on persistent storage, independent of the
+# volatile source worktrees, Kbuild output and artifacts on this runner.
 donor_rev=3719013ea210a7a84848027c71ed4146e1f56b7a
 samsung_rev=a6ddd116ae518389c81811fdde7e134a448c2548
 cache_root="$(dirname "$(realpath "$ARTIFACT_ROOT")")/migration414-cache"
@@ -18,24 +18,72 @@ trap 'rc=$?; printf "exit_code=%s\n" "$rc" > "$dest/result.txt"; exit "$rc"' EXI
 donor="$work/donor"
 samsung="$work/samsung"
 out="$work/out"
+
+# Runner-owned storage; override if HOME is not on a persistent volume.
+# Refuse known volatile filesystems rather than silently using RAM again.
+source_root="${MIGRATION_SOURCE_CACHE_ROOT:-$HOME/.cache/kernel_samsung_gts4l/migration414-sources}"
+mkdir -p "$source_root"
+source_root="$(realpath "$source_root")"
+source_fs="$(findmnt -n -o FSTYPE -T "$source_root")"
+case "$source_fs" in
+    ""|tmpfs|ramfs|devtmpfs)
+        printf 'ERROR: source cache must be on persistent disk: %s (%s)\n' "$source_root" "$source_fs" >&2
+        exit 1
+        ;;
+esac
+printf 'Persistent source cache: %s (filesystem %s)\n' "$source_root" "$source_fs"
+# Protect base population from other processes using the same persistent cache.
+exec 8>"$source_root/source.lock"
+flock 8
 checkout() {
-    local url="$1" rev="$2" dir="$3"
+    local url="$1" rev="$2" dir="$3" name="$4"
+    local base="$source_root/$name-$rev.git" stage
+    if [[ -e "$base" ]]; then
+        # An existing invalid cache is an error, not permission to delete it.
+        test "$(git -C "$base" rev-parse --is-bare-repository)" = true
+        git -C "$base" cat-file -e "$rev^{commit}"
+        test "$(git -C "$base" rev-parse refs/heads/pinned)" = "$rev"
+        printf 'PERSISTENT CACHE HIT: %s %s (no network fetch)\n' "$name" "$rev"
+    else
+        # Seed a bare repository from the existing downloaded RAM cache FIRST.
+        # Fetch only the pinned commit/tree, not staged migration changes.
+        # Populate a sibling temporary directory, then publish atomically.
+        stage="$(mktemp -d "$source_root/.$name-$rev.XXXXXX")"
+        git init -q --bare "$stage"
+        if [[ -d "$dir/.git" ]] && git -C "$dir" cat-file -e "$rev^{commit}" 2>/dev/null; then
+            printf 'PERSISTENT CACHE SEED FROM RAM: %s %s (no network fetch)\n' "$name" "$rev"
+            git -C "$stage" fetch --depth=1 --no-tags --update-shallow "$dir" "$rev"
+        else
+            printf 'PERSISTENT CACHE MISS: fetching %s %s\n' "$url" "$rev"
+            git -C "$stage" fetch --depth=1 --no-tags "$url" "$rev"
+        fi
+        git -C "$stage" update-ref refs/heads/pinned "$rev"
+        git -C "$stage" symbolic-ref HEAD refs/heads/pinned
+        git -C "$stage" fsck --connectivity-only --no-dangling
+        test ! -e "$stage/objects/info/alternates"
+        mv -T -- "$stage" "$base"
+        printf 'PERSISTENT CACHE READY: %s\n' "$base"
+    fi
     if [[ ! -d "$dir/.git" ]]; then
         git init -q "$dir"
     fi
     if ! git -C "$dir" cat-file -e "$rev^{commit}" 2>/dev/null; then
-        printf 'CACHE MISS: fetching %s %s\n' "$url" "$rev"
-        git -C "$dir" fetch --depth=1 --no-tags "$url" "$rev"
+        printf 'RAM CACHE MISS: restoring %s %s from persistent disk (no network fetch)\n' "$name" "$rev"
+        git -C "$dir" fetch --depth=1 --no-tags --update-shallow "$base" "$rev"
     else
-        printf 'CACHE HIT: %s %s (no network fetch)\n' "$url" "$rev"
+        printf 'RAM CACHE HIT: %s %s (no network fetch)\n' "$name" "$rev"
     fi
-    # Restore the exact pinned base before reapplying the migration recipe.
+    # Restore exact pinned base before reapplying the migration recipe.
+    # Keep all source worktree objects on RAM disk, including local .git.
     git -C "$dir" reset --hard "$rev"
     git -C "$dir" clean -fdx
     test "$(git -C "$dir" rev-parse HEAD)" = "$rev"
 }
-checkout https://github.com/OnePlus-5-T/4.14-kernel-oneplus-msm8998.git "$donor_rev" "$donor"
-checkout https://github.com/Inkypen79/kernel_samsung_gts4l.git "$samsung_rev" "$samsung"
+checkout https://github.com/OnePlus-5-T/4.14-kernel-oneplus-msm8998.git "$donor_rev" "$donor" donor
+checkout https://github.com/Inkypen79/kernel_samsung_gts4l.git "$samsung_rev" "$samsung" samsung
+# Source stores are now complete; the RAM build lock remains held.
+flock -u 8
+exec 8>&-
 # Preserve out-of-tree build output at a stable path; clean when toolchain
 # or explicit clean-build request changes. Kbuild tracks source/config deps.
 toolchain_id="$(sha256sum "$TOOLCHAIN/bin/aarch64-linux-gnu-gcc" | cut -d ' ' -f1):$(gcc -dumpfullversion -dumpversion)"
@@ -50,6 +98,7 @@ mkdir -p "$out"
 {
     printf 'donor_commit=%s\nsamsung_commit=%s\n' "$donor_rev" "$samsung_rev"
     printf 'migration_commit=%s\n' "${GITHUB_SHA:-unknown}"
+    printf 'persistent_source_root=%s\npersistent_source_fs=%s\nram_work_root=%s\n' "$source_root" "$source_fs" "$work"
     printf 'device=SM-T830\nstage=M17a\nstatus=Early boot diagnostic configuration and ramoops layout audit, NOT FLASHABLE\n'
 } > "$dest/manifest.txt"
 # Import only missing Samsung files. Never replace shared 4.14 drivers/headers.
