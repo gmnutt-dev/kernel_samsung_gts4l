@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M1: reproducible Samsung hardware graft onto the OnePlus CAF 4.14 kernel.
+# M2: reproducible Samsung hardware graft onto the OnePlus CAF 4.14 kernel.
 # Never flash this integration trial: compiling is not proof of board compatibility.
 set -euo pipefail
 dest="$(realpath "$1")"
@@ -96,7 +96,9 @@ import drivers/input/touchscreen/stm_fts1ba90a \
        'include/linux/input/sec*' 'include/linux/input/wacom*' \
        include/linux/t-base-tui.h include/linux/wakelock.h \
        include/linux/usb_notify.h include/linux/host_notify.h \
-       include/linux/vbus_notifier.h 'include/linux/mfd/samsung/*'
+       include/linux/vbus_notifier.h 'include/linux/mfd/samsung/*' \
+       include/linux/external_notify.h include/linux/usb_hw_param.h \
+       include/linux/usblog_proc_notify.h
 # M1: use existing wakeup_source implementation; legacy header is a wrapper.
 # Apply narrowly scoped edits against the pinned donor and Samsung files.
 python3 - "$donor" <<'PY'
@@ -174,6 +176,274 @@ edit("drivers/usb/gadget/function/u_qdss.c", "struct f_qdss *qdss = ep->driver_d
 edit("drivers/usb/gadget/function/u_qdss.c", "int uninit_data(struct usb_ep *ep)\n{\n\tint res = 0;", "int uninit_data(struct usb_ep *ep)\n{\n\tstruct f_qdss *qdss = ep->driver_data;\n\tstruct usb_gadget *gadget = qdss->gadget;\n\tint res = 0;")
 # Normalize the bit mask to boolean (destination may be a 1-bit field).
 edit("drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_api.c", "ft_session->limRmfEnabled = parse_rsn.RSN_Cap[0] & 0x80;", "ft_session->limRmfEnabled = !!(parse_rsn.RSN_Cap[0] & 0x80);")
+PY
+# M2: restore Samsung interface extensions without replacing whole core files.
+python3 - "$donor" "$samsung" <<'PY'
+from pathlib import Path
+import re, sys
+root, oldroot = map(Path, sys.argv[1:])
+def edit(path, old, new):
+    p = root / path
+    s = p.read_text()
+    assert s.count(old) == 1, (path, old, s.count(old))
+    p.write_text(s.replace(old, new))
+def before(path, anchor, text):
+    edit(path, anchor, text + anchor)
+def region(path, start, end):
+    s = (oldroot / path).read_text()
+    a = s.index(start)
+    b = s.index(end, a)
+    return s[a:b]
+# Public declaration of donor's ACPI-aware GIC initializer.
+before("include/linux/irqchip/arm-gic-common.h", "int gicv2m_init_gicv3(", "int gicv2m_init(struct fwnode_handle *parent_handle,\n\t\tstruct irq_domain *parent);\n\n")
+# Restore Samsung's numeric input ABI, without overwriting donor key codes.
+keys = ["KEY_WAKEUP_UNLOCK", "KEY_RECENT", "KEY_SIDE_GESTURE",
+        "KEY_BLACK_UI_GESTURE", "KEY_SIDE_GESTURE_RIGHT", "KEY_SIDE_GESTURE_LEFT"]
+p = root / "include/uapi/linux/input-event-codes.h"
+src = (oldroot / p.relative_to(root)).read_text()
+dst = p.read_text()
+lines = []
+for key in keys:
+    match = re.search(r"^#define\s+" + key + r"\s+(0x[0-9a-fA-F]+|\d+)\b.*$", src, re.M)
+    assert match, key
+    value = int(match.group(1), 0)
+    for name, number in re.findall(r"^#define\s+(KEY_\w+)\s+(0x[0-9a-fA-F]+|\d+)\b", dst, re.M):
+        assert int(number, 0) != value or name == key, (key, name, value)
+    if not re.search(r"^#define\s+" + key + r"\b", dst, re.M):
+        lines.append(match.group(0))
+before(str(p.relative_to(root)), "#define KEY_MAX", "\n".join(lines) + "\n\n")
+before("drivers/input/wacom/wacom_i2c.c", "#include <linux/kernel.h>", "#include <linux/module.h>\n")
+edit("include/linux/input.h", "#define input_dbg(mode, dev, fmt, ...) dev_dbg(dev, fmt, ##__VA_ARGS__)", "#define input_dbg(mode, dev, fmt, ...) dev_dbg(dev, fmt, ##__VA_ARGS__)\n#define input_raw_info(mode, dev, fmt, ...) dev_info(dev, fmt, ##__VA_ARGS__)\n/* Dedicated Samsung log buffer is not yet integrated. */\n#define input_log_fix() do { } while (0)")
+# Port the actual Samsung input enable/disable lifecycle and sysfs attribute.
+edit("include/linux/input.h", "\tunsigned int users;\n", "\tunsigned int users;\n\tunsigned int users_private;\n\tbool disabled;\n")
+edit("drivers/input/input.c", "\tif (!dev->users++ && dev->open)\n\t\tretval = dev->open(dev);\n\n\tif (retval) {\n\t\tdev->users--;", "\tdev->users_private++;\n\tif (!dev->disabled && !dev->users++ && dev->open)\n\t\tretval = dev->open(dev);\n\n\tif (retval) {\n\t\tdev->users_private--;\n\t\tif (!dev->disabled)\n\t\t\tdev->users--;")
+edit("drivers/input/input.c", "\tif (!--dev->users && dev->close)\n\t\tdev->close(dev);", "\t--dev->users_private;\n\tif (!dev->disabled && !--dev->users && dev->close)\n\t\tdev->close(dev);")
+helpers = region("drivers/input/input.c", "static int input_enable_device(", "/*\n * Simulate keyup events")
+before("drivers/input/input.c", "/*\n * Simulate keyup events", helpers)
+attrs = region("drivers/input/input.c", "static ssize_t input_dev_show_enabled(", "static struct attribute *input_dev_attrs[]")
+before("drivers/input/input.c", "static struct attribute *input_dev_attrs[]", attrs)
+edit("drivers/input/input.c", "\t&dev_attr_properties.attr,", "\t&dev_attr_properties.attr,\n\t&dev_attr_enabled.attr,")
+# Keep enum and sysfs property indexes aligned. Numeric properties must
+# precede the string range in this driver.
+edit("include/linux/power_supply.h", "\tPOWER_SUPPLY_PROP_POWER_DESIGN,", "\tPOWER_SUPPLY_PROP_CURRENT_FULL,\n\tPOWER_SUPPLY_PROP_POWER_DESIGN,")
+edit("drivers/power/supply/power_supply_sysfs.c", "\tPOWER_SUPPLY_ATTR(power_design),", "\tPOWER_SUPPLY_ATTR(current_full),\n\tPOWER_SUPPLY_ATTR(power_design),")
+edit("include/linux/power_supply.h", "\tPOWER_SUPPLY_PROP_BATTERY_TYPE,\n", "\tPOWER_SUPPLY_PROP_BATTERY_TYPE,\n\tPOWER_SUPPLY_PROP_MAX,\n\tPOWER_SUPPLY_EXT_PROP_MAX = POWER_SUPPLY_PROP_MAX + 256,\n")
+edit("include/linux/power_supply.h", "\tPOWER_SUPPLY_HEALTH_HOT,", "\tPOWER_SUPPLY_HEALTH_HOT,\n\tPOWER_SUPPLY_HEALTH_UNDERVOLTAGE,\n\tPOWER_SUPPLY_HEALTH_OVERHEATLIMIT,\n\tPOWER_SUPPLY_HEALTH_MAX,")
+# Guard text lookup for Samsung extended health values (not all have names).
+p = root / "drivers/power/supply/power_supply_sysfs.c"
+s = p.read_text()
+a = s.index("static const char * const power_supply_health_text[]")
+b = s.index("};", a)
+s = s[:b] + '\t[POWER_SUPPLY_HEALTH_UNDERVOLTAGE] = "Under voltage",\n\t[POWER_SUPPLY_HEALTH_OVERHEATLIMIT] = "Overheat limit",\n' + s[b:]
+p.write_text(s)
+edit("drivers/power/supply/power_supply_sysfs.c", 'else if (off == POWER_SUPPLY_PROP_HEALTH)\n\t\treturn sprintf(buf, "%s\\n",\n\t\t\t       power_supply_health_text[value.intval]);', 'else if (off == POWER_SUPPLY_PROP_HEALTH) {\n\t\tif (value.intval < 0 || value.intval >= ARRAY_SIZE(power_supply_health_text) ||\n\t\t    !power_supply_health_text[value.intval])\n\t\t\treturn sprintf(buf, "%d\\n", value.intval);\n\t\treturn sprintf(buf, "%s\\n", power_supply_health_text[value.intval]);\n\t}')
+# Native IIO port: preserve the original raw-vs-physical selection.
+# DT consumer channel mappings and calibration still need hardware audit.
+# Never return fabricated readings for a missing channel.
+edit("drivers/battery_v2/include/sec_battery.h", "#include <linux/qpnp/qpnp-adc.h>", "#include <linux/iio/consumer.h>")
+p = root / "drivers/battery_v2/sec_adc.c"
+s = p.read_text()
+a = s.index("static struct qpnp_vadc_chip *adc_client;")
+b = s.index("static void sec_bat_adc_ap_exit", a)
+s = s[:a] + """
+static const char *const gts4l_adc_names[SEC_BAT_ADC_CHANNEL_NUM] = {
+    [SEC_BAT_ADC_CHANNEL_TEMP] = "adc-temp",
+    [SEC_BAT_ADC_CHANNEL_BAT_CHECK] = "adc-bat",
+    [SEC_BAT_ADC_CHANNEL_USB_TEMP] = "adc-usb-temp",
+    [SEC_BAT_ADC_CHANNEL_CHG_TEMP] = "adc-chg-temp",
+    [SEC_BAT_ADC_CHANNEL_WPC_TEMP] = "adc-wpc-temp",
+    [SEC_BAT_ADC_CHANNEL_INBAT_VOLTAGE] = "adc-in-bat",
+    [SEC_BAT_ADC_CHANNEL_BLKT_TEMP] = "adc-blkt-temp",
+    [SEC_BAT_ADC_CHANNEL_SLAVE_CHG_TEMP] = "adc-slave-chg-temp",
+};
+
+static void sec_bat_adc_ap_init(struct platform_device *pdev,
+        struct sec_battery_info *battery)
+{
+    /* Channels are obtained per read; missing DT mappings fail explicitly. */
+}
+
+static int sec_bat_adc_ap_read(struct sec_battery_info *battery, int channel)
+{
+    struct iio_channel *adc;
+    int data, ret, tries;
+    if (channel == SEC_BAT_ADC_CHANNEL_TEMP_AMBIENT)
+        return 33000; /* Original board's fixed ambient value. */
+    if (channel < 0 || channel >= SEC_BAT_ADC_CHANNEL_NUM ||
+        !gts4l_adc_names[channel])
+        return -EINVAL;
+    adc = iio_channel_get(battery->dev, gts4l_adc_names[channel]);
+    if (IS_ERR(adc))
+        return PTR_ERR(adc);
+    for (tries = 0; tries < RETRY_CNT; tries++) {
+        if (channel == SEC_BAT_ADC_CHANNEL_BAT_CHECK ||
+            channel == SEC_BAT_ADC_CHANNEL_INBAT_VOLTAGE)
+            ret = iio_read_channel_processed(adc, &data);
+        else
+            ret = iio_read_channel_raw(adc, &data);
+        if (!ret)
+            break;
+    }
+    iio_channel_release(adc);
+    /* The VADC driver exposes processed voltage in millivolts. The
+     * original battery-id consumer used microvolts; audit DT scaling. */
+    if (ret)
+        return ret;
+    if (channel == SEC_BAT_ADC_CHANNEL_BAT_CHECK)
+        return data * 1000;
+    return data;
+}
+
+""" + s[b:]
+p.write_text(s)
+# Samsung-specific display data structures. Keep donor enum numbering for
+# existing events, and allocate new Samsung event identifiers at the end.
+panel = "drivers/video/fbdev/msm/mdss_panel.h"
+before(panel, "struct mipi_panel_info {", "enum {\n\tMDSS_PANEL_BLANK_BLANK = 0,\n\tMDSS_PANEL_BLANK_UNBLANK,\n\tMDSS_PANEL_BLANK_LOW_POWER,\n\tMDSS_PANEL_BLANK_READY_TO_UNBLANK,\n};\n\n")
+edit(panel, "\tMDSS_EVENT_MAX,", "\tMDSS_EVENT_MAX,\n\tMDSS_SAMSUNG_EVENT_START = MDSS_EVENT_MAX + 1,\n\tMDSS_SAMSUNG_EVENT_FRAME_UPDATE,\n\tMDSS_SAMSUNG_EVENT_FB_EVENT_CALLBACK,\n\tMDSS_SAMSUNG_EVENT_PANEL_RECOVERY,\n\tMDSS_SAMSUNG_EVENT_PANEL_ESD_RECOVERY,\n\tMDSS_SAMSUNG_EVENT_MULTI_RESOLUTION_START,\n\tMDSS_SAMSUNG_EVENT_MULTI_RESOLUTION_END,\n\tMDSS_SAMSUNG_EVENT_MAX,")
+edit(panel, "\tchar wr_mem_start;", "\tchar wr_mem_start;\n\tchar wr_sidemem_continue;\n\tchar wr_sidemem_start;")
+edit(panel, "\tint panel_power_state;", "\tint panel_power_state;\n\tint blank_state;\n\tint panel_state;")
+edit(panel, "struct mdss_panel_data {\n", "struct mdss_panel_data {\n\tvoid *panel_private;\n")
+dsi = "drivers/video/fbdev/msm/mdss_dsi.h"
+edit(dsi, "\tint link_state;\n};", "\tint link_state;\n\tchar *read_size;\n\tchar *read_startoffset;\n\tchar *name;\n\tint exclusive_pass;\n};")
+edit(dsi, "\tESD_MAX,", "\tESD_REG_IRQ,\n\tESD_MAX,")
+edit(dsi, "struct mdss_dsi_ctrl_pdata {\n", "struct mdss_dsi_ctrl_pdata {\n\tint (*event_handler)(struct mdss_panel_data *pdata, int event, void *arg);\n")
+before(dsi, "int mdss_dsi_panel_cmd_read(", "int mdss_samsung_parse_dcs_cmds(struct device_node *, struct dsi_panel_cmds *, char *, char *);\nint mdss_samsung_panel_cmd_read(struct mdss_dsi_ctrl_pdata *, struct dsi_panel_cmds *, int);\n")
+edit("drivers/video/fbdev/msm/mdss_dsi_cmd.h", "#define CMD_REQ_DMA_TPG 0x0040", "#define CMD_REQ_DMA_TPG 0x0040\n#define CMD_REQ_BROADCAST 0x0080")
+# Separate Samsung DT parser: Samsung read commands have two extra bytes.
+# Do not change ordinary Qualcomm command parsing. Validate every length and
+# release all temporary allocations on failure, including mixed read/write lists.
+p = root / "drivers/video/fbdev/msm/mdss_dsi_panel.c"
+with p.open("a") as f:
+    f.write("""
+#if IS_ENABLED(CONFIG_FB_MSM_MDSS_SAMSUNG)
+static bool gts4l_dsi_read_cmd(u8 dtype)
+{
+    return dtype == DTYPE_GEN_READ || dtype == DTYPE_GEN_READ1 ||
+           dtype == DTYPE_GEN_READ2 || dtype == DTYPE_DCS_READ;
+}
+int mdss_samsung_parse_dcs_cmds(struct device_node *np,
+        struct dsi_panel_cmds *pcmds, char *cmd_key, char *link_key)
+{
+    const char *data;
+    struct dsi_ctrl_hdr *hdr;
+    char *buf, *bp, *name = NULL, *sizes = NULL, *offsets = NULL;
+    struct dsi_cmd_desc *cmds = NULL;
+    int len, blen, cnt = 0, i;
+    bool read = false;
+    data = of_get_property(np, cmd_key, &blen);
+    if (!data || blen <= 0)
+        return -EINVAL;
+    buf = kmemdup(data, blen, GFP_KERNEL);
+    if (!buf)
+        return -ENOMEM;
+    bp = buf; len = blen;
+    while (len >= sizeof(*hdr)) {
+        int extra;
+        hdr = (struct dsi_ctrl_hdr *)bp;
+        hdr->dlen = ntohs(hdr->dlen);
+        extra = gts4l_dsi_read_cmd(hdr->dtype) ? 2 : 0;
+        read |= extra != 0;
+        if (hdr->dlen + extra > len - sizeof(*hdr))
+            goto invalid;
+        len -= sizeof(*hdr) + hdr->dlen + extra;
+        bp += sizeof(*hdr) + hdr->dlen + extra;
+        cnt++;
+    }
+    if (len || !cnt)
+        goto invalid;
+    cmds = kcalloc(cnt, sizeof(*cmds), GFP_KERNEL);
+    name = kstrdup(cmd_key, GFP_KERNEL);
+    if (read) {
+        sizes = kcalloc(cnt, sizeof(*sizes), GFP_KERNEL);
+        offsets = kcalloc(cnt, sizeof(*offsets), GFP_KERNEL);
+    }
+    if (!cmds || !name || (read && (!sizes || !offsets)))
+        goto nomem;
+    bp = buf;
+    for (i = 0; i < cnt; i++) {
+        hdr = (struct dsi_ctrl_hdr *)bp;
+        cmds[i].dchdr = *hdr;
+        bp += sizeof(*hdr);
+        cmds[i].payload = bp;
+        bp += hdr->dlen;
+        if (gts4l_dsi_read_cmd(hdr->dtype)) {
+            sizes[i] = *bp++;
+            offsets[i] = *bp++;
+        }
+    }
+    pcmds->buf = buf; pcmds->blen = blen;
+    pcmds->cmds = cmds; pcmds->cmd_cnt = cnt;
+    pcmds->name = name;
+    pcmds->read_size = sizes; pcmds->read_startoffset = offsets;
+    pcmds->link_state = DSI_HS_MODE;
+    if (link_key) {
+        data = of_get_property(np, link_key, NULL);
+        if (!data || strcmp(data, "dsi_hs_mode"))
+            pcmds->link_state = DSI_LP_MODE;
+    }
+    return 0;
+nomem:
+    kfree(name); kfree(cmds); kfree(sizes); kfree(offsets); kfree(buf);
+    return -ENOMEM;
+invalid:
+    kfree(buf);
+    return -EINVAL;
+}
+int mdss_samsung_panel_cmd_read(struct mdss_dsi_ctrl_pdata *ctrl,
+        struct dsi_panel_cmds *pcmds, int read_size)
+{
+    struct dcs_cmd_req req = { 0 };
+    int rc;
+    if (!ctrl || !pcmds || !pcmds->cmds || !pcmds->cmd_cnt)
+        return -EINVAL;
+    if (ctrl->panel_data.panel_info.dcs_cmd_by_left &&
+        ctrl->ndx != DSI_CTRL_LEFT)
+        return -EINVAL;
+    if (!read_size && pcmds->read_size)
+        read_size = (u8)pcmds->read_size[0];
+    if (read_size <= 0)
+        return -EINVAL;
+    req.cmds = pcmds->cmds;
+    req.cmds_cnt = 1;
+    req.flags = CMD_REQ_RX | CMD_REQ_COMMIT;
+    req.rlen = read_size;
+    req.rbuf = ctrl->rx_buf.data;
+    rc = mdss_dsi_cmdlist_put(ctrl, &req);
+    return rc < 0 ? rc : ctrl->rx_buf.len;
+}
+#endif
+""")
+# Samsung callback entry points, wired after native controller setup.
+p = "drivers/video/fbdev/msm/mdss_dsi.c"
+before(p, '#include "mdss_dsi.h"', '#if IS_ENABLED(CONFIG_FB_MSM_MDSS_SAMSUNG)\n#include "samsung/ss_dsi_panel_common.h"\n#endif\n')
+before(p, '\tpr_debug("%s: Panel data initialized\\n", __func__);', '#if IS_ENABLED(CONFIG_FB_MSM_MDSS_SAMSUNG)\n\tmdss_samsung_panel_init(pan_node, ctrl_pdata);\n\tmdss_samsung_panel_parse_dt(pan_node, ctrl_pdata);\n#endif\n')
+edit(p, '\tdefault:\n\t\tpr_debug("%s: unhandled event=%d\\n", __func__, event);', '\tdefault:\n#if IS_ENABLED(CONFIG_FB_MSM_MDSS_SAMSUNG)\n\t\tif (ctrl_pdata->event_handler && event >= MDSS_SAMSUNG_EVENT_START) {\n\t\t\trc = ctrl_pdata->event_handler(pdata, event, arg);\n\t\t\tbreak;\n\t\t}\n#endif\n\t\tpr_debug("%s: unhandled event=%d\\n", __func__, event);')
+# Track actual donor panel-on/off transitions, not arbitrary defaults.
+p = "drivers/video/fbdev/msm/mdss_dsi_panel.c"
+edit(p, "\tctrl->is_panel_on = true;", "\tctrl->is_panel_on = true;\n\tpinfo->panel_state = true;\n\tpinfo->blank_state = MDSS_PANEL_BLANK_UNBLANK;")
+edit(p, "\tctrl->is_panel_on = false;", "\tctrl->is_panel_on = false;\n\tpinfo->panel_state = false;\n\tpinfo->blank_state = MDSS_PANEL_BLANK_BLANK;")
+# Legacy debug image dumping dereferences private ION internals and writes
+# reserved splash memory. Exclude this optional diagnostic, not display I/O.
+p = root / "drivers/video/fbdev/msm/samsung/ss_dsi_panel_debug.c"
+s = p.read_text()
+a = s.index('#include "../../../../staging/android/ion/ion_priv.h"')
+b = s.index("static ssize_t mdss_samsung_dump_regs_debug", a)
+s = s[:a] + """
+void samsung_image_dump_worker(struct samsung_display_driver_data *vdd,
+        struct work_struct *work)
+{
+    pr_warn_once("Samsung legacy ION image dump unavailable on 4.14\\n");
+}
+void samsung_mdss_image_dump(void)
+{
+    pr_warn_once("Samsung legacy ION image dump unavailable on 4.14\\n");
+}
+
+""" + s[b:]
+p.write_text(s)
+# Remaining POC/clock, broadcast handling, ESD, xlog and panel power/brightness
+# hook reconciliation are intentionally NOT replaced by dummy callbacks.
 PY
 # Explicit board identity; do not import old ARM64 core Kconfig.
 cat > "$donor/arch/arm64/Kconfig.gts4l" <<'KCONFIG'
@@ -275,7 +545,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m1"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m2"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
@@ -306,5 +576,5 @@ make O="$out" HOSTCC="gcc -fcommon" -k -j"$jobs" Image.gz
 cp "$out/arch/arm64/boot/Image.gz" "$dest/Image.gz"
 cat "$dest/Image.gz" "$dest/msm8998-sec-gts4lwifi-r02.dtb" "$dest/msm8998-sec-gts4lwifi-r04.dtb" "$dest/msm8998-sec-gts4lwifi-r06.dtb" > "$dest/Image.gz-dtb"
 # Even successful linking does not establish panel, power or vendor ABI compatibility.
-# No AK3 installer or boot image is produced at M1.
+# No AK3 installer or boot image is produced at M2.
 (cd "$dest"; sha256sum Image.gz Image.gz-dtb *.dtb kernel.config > SHA256SUMS)
