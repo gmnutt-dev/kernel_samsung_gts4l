@@ -3,7 +3,7 @@ name: Tab S4 kernel (local runner)
 on:
   push:
     branches:
-      - experiment/stage8g-graphics-lifetime
+      - experiment/stage8h-display-video-integrity
   workflow_dispatch:
 
 permissions:
@@ -106,7 +106,7 @@ jobs:
           cat > anykernel.sh <<'AK3'
           ### AnyKernel3 - Galaxy Tab S4 Wi-Fi kernel
           properties() { '
-          kernel.string=Tab S4 Stage 8G - SM-T830
+          kernel.string=Tab S4 Stage 8H - SM-T830
           do.devicecheck=1
           do.modules=0
           do.systemless=0
@@ -147,7 +147,7 @@ jobs:
           test -s tools/busybox
           test -s LICENSE
           chmod 755 anykernel.sh
-          package="TabS4-Stage8G-SM-T830-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT.zip"
+          package="TabS4-Stage8H-SM-T830-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT.zip"
           python3 -m zipfile -c "$work/$package" anykernel.sh Image.gz META-INF tools LICENSE
           unzip -t "$work/$package"
           unzip -p "$work/$package" Image.gz | cmp - "$dest/Image.gz"
@@ -160,7 +160,7 @@ jobs:
       - name: Upload directly flashable AnyKernel3 ZIP (no outer archive)
         uses: actions/upload-artifact@v7
         with:
-          path: ${{ env.ARTIFACT_ROOT }}/${{ github.run_id }}-${{ github.run_attempt }}/TabS4-Stage8G-SM-T830-${{ github.run_number }}-${{ github.run_attempt }}.zip
+          path: ${{ env.ARTIFACT_ROOT }}/${{ github.run_id }}-${{ github.run_attempt }}/TabS4-Stage8H-SM-T830-${{ github.run_number }}-${{ github.run_attempt }}.zip
           archive: false
           if-no-files-found: error
           retention-days: 7
@@ -168,10 +168,10 @@ jobs:
       - name: Upload verified kernel artifacts to GitHub
         uses: actions/upload-artifact@v7
         with:
-          name: TabS4-SM-T830-Stage8G-raw-${{ github.run_number }}-${{ github.run_attempt }}
+          name: TabS4-SM-T830-Stage8H-raw-${{ github.run_number }}-${{ github.run_attempt }}
           path: |
             ${{ env.ARTIFACT_ROOT }}/${{ github.run_id }}-${{ github.run_attempt }}/
-            !${{ env.ARTIFACT_ROOT }}/${{ github.run_id }}-${{ github.run_attempt }}/TabS4-Stage8G-SM-T830-*.zip
+            !${{ env.ARTIFACT_ROOT }}/${{ github.run_id }}-${{ github.run_attempt }}/TabS4-Stage8H-SM-T830-*.zip
           if-no-files-found: error
           compression-level: 1
           retention-days: 7
