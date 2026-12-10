@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M6: reproducible Samsung hardware graft onto the OnePlus CAF 4.14 kernel.
+# M6.1: reproducible Samsung hardware graft onto the OnePlus CAF 4.14 kernel.
 # Never flash this integration trial: compiling is not proof of board compatibility.
 set -euo pipefail
 dest="$(realpath "$1")"
@@ -862,12 +862,23 @@ edit(p, "\treturn error;\n}\n\nstatic int s2mu004_haptic_remove", """    if (!er
 }
 
 static int s2mu004_haptic_remove""")
-edit(p, "\ts2mu004_haptic_i2c(haptic, false);\n\tkfree(haptic);", """    mutex_lock(&gts4l_haptic_lock);
+edit(p, "\ts2mu004_haptic_i2c(haptic, false);\n\tkfree(haptic);\n\treturn 0;\n}", """    mutex_lock(&gts4l_haptic_lock);
     if (s2mu004_g_hap_data == haptic)
         s2mu004_g_hap_data = NULL;
 	s2mu004_haptic_i2c(haptic, false);
     mutex_unlock(&gts4l_haptic_lock);
-	kfree(haptic);""")
+    i2c_set_clientdata(client, NULL);
+	kfree(haptic);
+	return 0;
+}""")
+# Shutdown quiesces hardware; only remove owns the final free.
+edit(p, "\ts2mu004_haptic_i2c(haptic, false);\n\tkfree(haptic);\n}", """    mutex_lock(&gts4l_haptic_lock);
+    if (s2mu004_g_hap_data == haptic)
+        s2mu004_g_hap_data = NULL;
+    if (haptic)
+        s2mu004_haptic_i2c(haptic, false);
+    mutex_unlock(&gts4l_haptic_lock);
+}""")
 edit(p, """	u8 temp = 0;
 
 	s2mu004_read_reg(s2mu004_g_hap_data->i2c, 0x9F, &temp);
@@ -1006,7 +1017,7 @@ scripts/config --file "$out/.config" \
     --disable ZSWAP --disable VNSWAP \
     --disable ARCH_ONEPLUS_CHEESEBURGER --disable ARCH_ONEPLUS_DUMPLING \
     --disable BUILD_QCOM_REFERENCE_PLATFORMS --disable BUILD_ARM64_APPENDED_DTB_IMAGE \
-    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m6"
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-gts4l-m6.1"
 # Aarch32 vDSO is optional for this compile-only test if no cross compiler is installed.
 if command -v arm-linux-gnueabi-gcc >/dev/null; then
     export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
