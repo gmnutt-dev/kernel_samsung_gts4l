@@ -4245,9 +4245,12 @@ root,old,dest=map(Path,sys.argv[1:])
 legacy=(old/"drivers/thermal/qpnp-adc-tm.c").read_text()
 common=(old/"drivers/hwmon/qpnp-adc-common.c").read_text()
 for k,v in {"QPNP_BTM_HC_STATUS1":0x08,"QPNP_BTM_HC_STATUS_LOW":0x0a,"QPNP_BTM_HC_STATUS_HIGH":0x0b,"QPNP_BTM_HC_ADC_DIG_PARAM":0x42,"QPNP_BTM_HC_FAST_AVG_CTL":0x43,"QPNP_BTM_EN_CTL1":0x46,"QPNP_BTM_CONV_REQ":0x47,"QPNP_BTM_MEAS_INTERVAL_CTL":0x50,"QPNP_BTM_MEAS_INTERVAL_CTL2":0x51}.items():
-    assert re.search(r"^#define\s+"+k+r"\s+"+hex(v)+r"\b",legacy,re.M|re.I),(k,v)
+    matches=re.findall(r"^#define\s+"+k+r"\s+(0x[0-9a-f]+)\b",legacy,re.M|re.I)
+    assert matches and all(int(x,16)==v for x in matches),(k,v,matches)
 for k,v in {"ADC_CH_SEL_CTL":0x60,"LOW_THR0":0x61,"LOW_THR1":0x62,"HIGH_THR0":0x63,"HIGH_THR1":0x64,"MEAS_INTERVAL_CTL":0x65,"CTL":0x66,"EN":0x67}.items():
-    assert re.search(r"^#define\s+QPNP_BTM_Mn_"+k+r"\(n\)\s+\(\(n \* 8\) \+ "+hex(v)+r"\)",legacy,re.M|re.I),(k,v)
+    matches=re.findall(r"^#define\s+QPNP_BTM_Mn_"+k+r"\(n\)\s+\(\(n\s*\*\s*8\)\s*\+\s*(0x[0-9a-f]+)\)",legacy,re.M|re.I)
+    assert matches and all(int(x,16)==v for x in matches),(k,v,matches)
+print("M14d3b1.1 17 ADC-TM register definitions verified numerically, including duplicate definitions")
 m=re.search(r"static const struct qpnp_vadc_map_pt adcmap_100k_104ef_104fb_1875_vref\[\] = \{(.*?)\n\};",common,re.S)
 assert m
 table=[(int(x),int(y)) for x,y in re.findall(r"\{\s*(\d+),\s*(-?\d+)\s*\}",m[1])]
