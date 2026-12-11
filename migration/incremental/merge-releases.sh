@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Apply complete upstream release deltas with an explicit upstream baseline.
-# No vendor-file overwrite policy, no conflict auto-resolution, no history rewrite.
+# Compare cumulative upstream release deltas from the same Samsung baseline.
+# Audit only: no compilation, no auto-resolution, no source commits or push.
 set -euo pipefail
 dest="$(realpath "$1")"
 trap 'rc=$?; printf "exit_code=%s\n" "$rc" > "$dest/result.txt"; exit "$rc"' EXIT
@@ -61,131 +61,109 @@ else
     echo 'RAM CACHE HIT: Samsung'
 fi
 git -C "$work" update-ref refs/cache/samsung "$base"
-# Branch metadata and new blobs only; existing Samsung blobs already in RAM.
-# Public fork fetch uses the same URL as checkout, but no write credentials.
-git -C "$work" config remote.origin.url "https://github.com/$GITHUB_REPOSITORY.git"
-git -C "$work" config remote.origin.promisor true
-git -C "$work" config remote.origin.partialclonefilter blob:none
-if ! GIT_NO_LAZY_FETCH=1 git -C "$work" cat-file -e "$GITHUB_SHA^{commit}" 2>/dev/null; then
-    git -C "$work" fetch --depth=1 --no-tags --filter=blob:none origin "$GITHUB_SHA"
-fi
-# Dedicated worktree: discard previous failed merge state, not cached objects.
-git -C "$work" reset --hard "$GITHUB_SHA"
-git -C "$work" checkout --detach "$GITHUB_SHA"
+# Independent audits of cumulative upstream changes against EXACT Samsung base.
+# The workflow checkout is only tooling, never a source input.
+# Keep full diagnostic data locally; upload only compact summaries.
+publish="$dest/summary"
+mkdir -p "$publish"
+git -C "$work" cherry-pick --quit
+git -C "$work" reset --hard "$base"
+git -C "$work" checkout --detach "$base"
 git -C "$work" clean -fdx
-test "$(git -C "$work" rev-parse HEAD)" = "$GITHUB_SHA"
-git -C "$work" fetch --depth=1 --no-tags --update-shallow "$cache" \
-    '+refs/heads/v4.*:refs/remotes/upstream/v4.*'
+for i in "${!tags[@]}"; do
+    if ! git -C "$work" cat-file -e "${revs[$i]}^{commit}" 2>/dev/null; then
+        git -C "$work" fetch --depth=1 --no-tags --update-shallow "$cache" "${revs[$i]}"
+    fi
+    git -C "$work" update-ref "refs/remotes/upstream/${tags[$i]}" "${revs[$i]}"
+done
 cd "$work"
-for i in "${!tags[@]}"; do
-    test "$(git rev-parse "refs/remotes/upstream/${tags[$i]}")" = "${revs[$i]}"
-done
-printf 'samsung_base=%s\nworkflow_head=%s\nbranch=%s\n' "$base" "$GITHUB_SHA" "$branch" > "$dest/manifest.txt"
-for i in "${!tags[@]}"; do
-    printf '%s=%s\n' "${tags[$i]}" "${revs[$i]}" >> "$dest/manifest.txt"
-done
-state=migration/incremental/UPSTREAM-BASE
-current=v4.4
-if [[ -f "$state" ]]; then current="$(cat "$state")"; fi
-case "$current" in v4.4|v4.5|v4.6|v4.7) ;; *) echo "Invalid release marker: $current"; exit 1;; esac
-printf 'starting_release=%s\n' "$current" >> "$dest/manifest.txt"
-export ARCH=arm64
-export CROSS_COMPILE="$TOOLCHAIN/bin/aarch64-linux-gnu-"
-test -x "${CROSS_COMPILE}gcc"
-# Working unified LineageOS boot uses the LTE-named configuration and Rev06 DTB.
-# Preserve that existing control, rather than changing board variants during migration.
-cfg=gts4llte_defconfig
-test -f "arch/arm64/configs/$cfg"
+{
+    printf 'samsung_base=%s\nworkflow_head=%s\nmode=independent-cumulative-audit\n' "$base" "$GITHUB_SHA"
+    for i in "${!tags[@]}"; do printf '%s=%s\n' "${tags[$i]}" "${revs[$i]}"; done
+} > "$publish/manifest.txt"
+printf 'release\tupstream_changes\tconflicted_paths\ttext_conflict_blocks\tpaths_without_text_markers\tarm64_paths\tmm_paths\tinclude_paths\tstatus\n' > "$publish/comparison.tsv"
 for i in 1 2 3; do
-    old="${tags[$((i-1))]}"
     new="${tags[$i]}"
-    [[ "$current" == "$old" ]] || continue
+    git cherry-pick --quit
+    git reset --hard "$base"
+    git clean -fdx
+    test "$(git rev-parse HEAD)" = "$base"
+    test -z "$(git status --porcelain)"
     stage="$dest/$new"
-    mkdir "$stage"
-    before="$(git rev-parse HEAD)"
-    printf '%s -> %s\n' "$old" "$new"
-    # A synthetic commit has the exact upstream new tree and exact previous
-    # upstream tree as its parent. Cherry-pick therefore uses that explicit
-    # base even if the vendor repository has shallow or rewritten ancestry.
-    # This is a source-tree delta, not a claim of merging upstream history.
-    delta="$(printf 'Upstream release delta %s to %s\n' "$old" "$new" |
-        git commit-tree "${revs[$i]}^{tree}" -p "${revs[$((i-1))]}")"
-    printf 'vendor_before=%s\nupstream_delta=%s\n' "$before" "$delta" > "$stage/manifest.txt"
-    git diff --stat "${revs[$((i-1))]}" "${revs[$i]}" > "$stage/upstream-stat.txt"
-    git diff --name-status "${revs[$((i-1))]}" "${revs[$i]}" > "$stage/upstream-files.tsv"
-    if ! git -c merge.conflictStyle=diff3 -c rerere.enabled=false cherry-pick --no-commit "$delta" > "$stage/merge.log" 2>&1; then
-        git status --porcelain=v1 > "$stage/status.txt"
-        git diff --name-only --diff-filter=U > "$stage/conflicts.txt"
-        git ls-files -u > "$stage/unmerged-index.txt"
-        git diff --cc > "$stage/conflict-diff.txt"
-        git diff --cached --stat > "$stage/staged-stat.txt"
-        git diff --cached --binary --full-index > "$stage/staged-diff.patch"
-        # Include exact base/ours/theirs text for every unresolved path.
-        # Stage 1 = upstream old, stage 2 = Samsung, stage 3 = upstream new.
-        mkdir "$stage/conflict-blobs"
-        git ls-files -u -z | while IFS= read -r -d '' entry; do
-            meta="${entry%%$'\t'*}"
-            path="${entry#*$'\t'}"
-            read -r mode oid slot <<< "$meta"
-            file="$stage/conflict-blobs/$slot/$path"
-            mkdir -p "$(dirname "$file")"
-            git cat-file blob "$oid" > "$file"
-        done
-        printf 'release=%s\nstatus=merge-conflict-or-error\nconflicted_paths=%s\n' "$new" "$(wc -l < "$stage/conflicts.txt")" > "$stage/result.txt"
-        cat "$stage/merge.log"
-        echo "Stopped at $new: no unresolved source is committed or pushed."
-        exit 2
-    fi
-    test -z "$(git ls-files -u)"
+    report="$publish/$new"
+    mkdir -p "$stage" "$report"
+    delta="$(printf 'Cumulative upstream release delta v4.4 to %s\n' "$new" | git commit-tree "${revs[$i]}^{tree}" -p "${revs[0]}")"
+    printf 'vendor_base=%s\nupstream_base=%s\nupstream_target=%s\nsynthetic_delta=%s\n' "$base" "${revs[0]}" "${revs[$i]}" "$delta" > "$report/manifest.txt"
+    git diff --stat "${revs[0]}" "${revs[$i]}" > "$report/upstream-stat.txt"
+    git diff --name-status "${revs[0]}" "${revs[$i]}" > "$report/upstream-files.tsv"
+    rc=0
+    git -c merge.conflictStyle=diff3 -c rerere.enabled=false cherry-pick --no-commit "$delta" > "$stage/merge.log" 2>&1 || rc=$?
+    git diff --name-only --diff-filter=U -z > "$stage/conflicts.z"
+    git diff --name-only --diff-filter=U > "$report/conflicts.txt"
+    git ls-files -u > "$report/unmerged-index.txt"
+    git status --porcelain=v1 > "$stage/status.txt"
+    git diff --cc > "$stage/conflict-diff.txt"
     git diff --cached --stat > "$stage/staged-stat.txt"
-    git diff --cached --name-status > "$stage/staged-files.tsv"
     git diff --cached --binary --full-index > "$stage/staged-diff.patch"
-    git diff --cached --check > "$stage/whitespace-check.txt" || true
-    # Do not automatically resolve version metadata or missing backport
-    # dependencies. The actual Kbuild release must match the intended stage.
-    mkdir -p "$(dirname "$state")"
-    printf '%s\n' "$new" > "$state"
-    git add "$state"
-    git commit -m "Integrate upstream Linux $new release delta into Samsung" \
-        -m "Previous upstream snapshot: ${revs[$((i-1))]}" \
-        -m "New upstream snapshot: ${revs[$i]}" \
-        -m "Three-way source merge; compilation trial; physical boot unverified."
-    candidate="$(git rev-parse HEAD)"
-    printf 'candidate=%s\n' "$candidate" >> "$stage/manifest.txt"
-    out="$ram/out-$base-$new"
-    toolchain_id="$(sha256sum "$TOOLCHAIN/bin/aarch64-linux-gnu-gcc" | cut -d ' ' -f1):$(gcc -dumpfullversion -dumpversion)"
-    if [[ ! -f "$out/toolchain-id" ]] || [[ "$(cat "$out/toolchain-id")" != "$toolchain_id" ]]; then
-        rm -rf -- "$out"
-        mkdir -p "$out"
-        printf '%s\n' "$toolchain_id" > "$out/toolchain-id"
-        echo "Kbuild: clean output for $new"
-    else
-        echo "Kbuild: reusing existing output for $new"
-    fi
-    if ! make O="$out" "$cfg" > "$stage/config.log" 2>&1; then
-        cat "$stage/config.log"
-        printf 'status=config-failed\n' > "$stage/result.txt"
-        exit 3
-    fi
-    cp "$out/.config" "$stage/kernel.config"
-    release="$(make -s O="$out" kernelrelease)"
-    printf '%s\n' "$release" > "$stage/kernelrelease.txt"
-    case "$release" in "${new#v}".*) ;; *) echo "Kernel release mismatch: $release"; exit 3;; esac
-    if ! make -j"$(nproc)" O="$out" Image.gz-dtb > "$stage/compile.log" 2>&1; then
-        tail -n 100 "$stage/compile.log"
-        printf 'status=compile-failed\n' > "$stage/result.txt"
-        exit 4
-    fi
-    test -s "$out/arch/arm64/boot/Image.gz-dtb"
-    cp "$out/arch/arm64/boot/Image.gz-dtb" "$stage/"
-    cp "$out/System.map" "$stage/"
-    (cd "$stage" && sha256sum Image.gz-dtb System.map kernel.config > SHA256SUMS)
-    # Use the checkout's credential helper, not a token in the command line.
-    # A normal non-forced push fails if the branch moved during compilation.
-    git -C "$GITHUB_WORKSPACE" fetch --no-tags --update-shallow "$work" "$candidate"
-    git -C "$GITHUB_WORKSPACE" push origin "$candidate:refs/heads/$branch"
-    printf 'status=compiled-and-pushed\ncommit=%s\n' "$candidate" > "$stage/result.txt"
-    current="$new"
+    git ls-files -u -z > "$stage/unmerged-index.z"
+    mkdir "$stage/conflict-blobs"
+    while IFS= read -r -d '' entry; do
+        meta="${entry%%$'\t'*}"
+        path="${entry#*$'\t'}"
+        read -r mode oid slot <<< "$meta"
+        file="$stage/conflict-blobs/$slot/$path"
+        mkdir -p "$(dirname "$file")"
+        if [[ "$mode" == 160000 ]]; then printf '%s\n' "$oid" > "$file"; else git cat-file blob "$oid" > "$file"; fi
+    done < "$stage/unmerged-index.z"
+    python3 - "$stage" "$report" "$publish/comparison.tsv" "$new" "$rc" <<'PY'
+import sys, pathlib, collections, re, csv
+stage, report, comparison = map(pathlib.Path, sys.argv[1:4])
+release, rc = sys.argv[4], int(sys.argv[5])
+paths = [p.decode('utf-8','surrogateescape') for p in (stage/'conflicts.z').read_bytes().split(b'\0') if p]
+status = 'conflicts' if paths else ('merge-error' if rc else 'clean')
+if paths and not rc:
+    status = 'merge-error'
+slots = collections.defaultdict(dict)
+for entry in (stage/'unmerged-index.z').read_bytes().split(b'\0'):
+    if not entry: continue
+    meta, p = entry.split(b'\t',1)
+    mode, oid, slot = meta.decode().split()
+    slots[p.decode('utf-8','surrogateescape')][slot] = (mode,oid)
+groups = collections.Counter()
+blocks = collections.Counter()
+zero = 0
+with (report/'conflict-metrics.tsv').open('w',encoding='utf-8',errors='backslashreplace',newline='') as f:
+    w = csv.writer(f,delimiter='\t',lineterminator='\n')
+    w.writerow(['path','subsystem','marker_blocks','index_stages','vendor_lines','upstream_lines','vendor_upstream_identical'])
+    for p in paths:
+        group = '/'.join(p.split('/')[:2]) if p.startswith(('arch/','drivers/','fs/','include/','net/','tools/','sound/')) else p.split('/')[0]
+        groups[group] += 1
+        path = pathlib.Path(p)
+        count = 0
+        if path.is_file() and not path.is_symlink():
+            count = len(re.findall(rb'(?m)^<{7}(?: |$)',path.read_bytes()))
+        blocks[group] += count
+        zero += count == 0
+        def lines(slot):
+            v = stage/'conflict-blobs'/slot/p
+            return len(v.read_bytes().splitlines()) if v.is_file() else ''
+        d = slots[p]
+        w.writerow([p,group,count,','.join(sorted(d)),lines('2'),lines('3'),int('2' in d and '3' in d and d['2']==d['3'])])
+with (report/'subsystems.tsv').open('w') as f:
+    f.write('subsystem\tconflicted_paths\ttext_conflict_blocks\n')
+    for g,n in groups.most_common(): f.write(f'{g}\t{n}\t{blocks[g]}\n')
+nup = len((report/'upstream-files.tsv').read_text().splitlines())
+row = [release,nup,len(paths),sum(blocks.values()),zero,sum(p.startswith('arch/arm64/') for p in paths),sum(p.startswith('mm/') for p in paths),sum(p.startswith('include/') for p in paths),status]
+with comparison.open('a') as f: f.write('\t'.join(map(str,row))+'\n')
+(report/'result.txt').write_text(f'release={release}\nstatus={status}\ncherry_pick_exit={rc}\nconflicted_paths={len(paths)}\ntext_conflict_blocks={sum(blocks.values())}\nfull_diagnostics={stage}\n')
+print('\t'.join(map(str,row)), flush=True)
+if status == 'merge-error': sys.exit(3)
+PY
+    # Each trial gets independent source state. Conflicts are an audit result,
+    # not an infrastructure failure. Never commit or push any merged source.
 done
-printf 'completed_release=%s\n' "$current" >> "$dest/manifest.txt"
-echo "Release integration completed through $current. Physical boot remains unverified."
+git cherry-pick --quit
+git reset --hard "$base"
+git clean -fdx
+cat "$publish/comparison.tsv"
+echo "Completed independent v4.5, v4.6 and v4.7 source audits. No compilation or source push."

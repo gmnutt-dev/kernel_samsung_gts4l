@@ -1,4 +1,4 @@
-name: SM-T830 incremental upstream release merge
+name: SM-T830 cumulative upstream merge audit
 on:
   push:
     branches:
@@ -8,7 +8,7 @@ on:
       - migration/incremental/**
   workflow_dispatch:
 permissions:
-  contents: write
+  contents: read
 concurrency:
   group: tab-s4-kernel-build
   cancel-in-progress: false
@@ -25,8 +25,8 @@ jobs:
         with:
           fetch-depth: 1
           sparse-checkout: migration/incremental
-          persist-credentials: true
-      - name: Reconcile native upstream release deltas
+          persist-credentials: false
+      - name: Audit independent cumulative release merges
         shell: bash
         run: |
           set -euo pipefail
@@ -34,15 +34,15 @@ jobs:
           dest="$ARTIFACT_ROOT/incremental-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           mkdir -p "$dest"
           test "$(findmnt -n -o FSTYPE -T "$dest")" = tmpfs
-          printf 'SOURCE MERGE AND COMPILATION TRIAL ONLY. DO NOT FLASH.\n' > "$dest/DO-NOT-FLASH.txt"
+          printf 'SOURCE MERGE AUDIT ONLY. DO NOT FLASH.\n' > "$dest/DO-NOT-FLASH.txt"
           bash -n migration/incremental/merge-releases.sh
           bash migration/incremental/merge-releases.sh "$dest" 2>&1 | tee "$dest/build.log"
-      - name: Publish reports even on conflicts or compile failure
+      - name: Publish compact comparison reports
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: SM-T830-incremental-merge-NOT-FLASHABLE-${{ github.run_number }}-${{ github.run_attempt }}
-          path: ${{ env.ARTIFACT_ROOT }}/incremental-${{ github.run_id }}-${{ github.run_attempt }}/
+          name: SM-T830-cumulative-audit-${{ github.run_number }}-${{ github.run_attempt }}
+          path: ${{ env.ARTIFACT_ROOT }}/incremental-${{ github.run_id }}-${{ github.run_attempt }}/summary/
           if-no-files-found: warn
-          compression-level: 1
+          compression-level: 6
           retention-days: 7
