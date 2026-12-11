@@ -1,0 +1,47 @@
+name: SM-T830 incremental upstream release merge
+on:
+  push:
+    branches:
+      - experiment/incremental-upstream-4.7
+    paths:
+      - .github/workflows/merge-tab-s4-incremental.yml
+      - migration/incremental/**
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: tab-s4-kernel-build
+  cancel-in-progress: false
+jobs:
+  release-merge:
+    runs-on: [self-hosted, linux, x64, kernel-build, arm64, tab-s4]
+    timeout-minutes: 120
+    env:
+      TOOLCHAIN: /opt/toolchains/gcc-linaro-6.5.0-2018.12-x86_64_aarch64-linux-gnu
+      ARTIFACT_ROOT: /build/ramdisk/kernel_samsung_gts4l/artifacts
+    steps:
+      - name: Check out experimental branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: true
+      - name: Reconcile native upstream release deltas
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/experiment/incremental-upstream-4.7
+          dest="$ARTIFACT_ROOT/incremental-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir -p "$dest"
+          test "$(findmnt -n -o FSTYPE -T "$dest")" = tmpfs
+          printf 'SOURCE MERGE AND COMPILATION TRIAL ONLY. DO NOT FLASH.\n' > "$dest/DO-NOT-FLASH.txt"
+          bash -n migration/incremental/merge-releases.sh
+          bash migration/incremental/merge-releases.sh "$dest" 2>&1 | tee "$dest/build.log"
+      - name: Publish reports even on conflicts or compile failure
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: SM-T830-incremental-merge-NOT-FLASHABLE-${{ github.run_number }}-${{ github.run_attempt }}
+          path: ${{ env.ARTIFACT_ROOT }}/incremental-${{ github.run_id }}-${{ github.run_attempt }}/
+          if-no-files-found: warn
+          compression-level: 1
+          retention-days: 7
