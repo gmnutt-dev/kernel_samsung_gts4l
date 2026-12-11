@@ -20,10 +20,11 @@ jobs:
       TOOLCHAIN: /opt/toolchains/gcc-linaro-6.5.0-2018.12-x86_64_aarch64-linux-gnu
       ARTIFACT_ROOT: /build/ramdisk/kernel_samsung_gts4l/artifacts
     steps:
-      - name: Check out experimental branch
+      - name: Check out migration tooling only
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
+          sparse-checkout: migration/incremental
           persist-credentials: true
       - name: Reconcile native upstream release deltas
         shell: bash

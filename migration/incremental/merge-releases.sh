@@ -8,6 +8,14 @@ base=a6ddd116ae518389c81811fdde7e134a448c2548
 branch=experiment/incremental-upstream-4.7
 tags=(v4.4 v4.5 v4.6 v4.7)
 revs=(afd2ff9b7e1b367172f18ba7f693dfb62bdcb2dc b562e44f507e863c6792946e4e1b1449fbbac85d 2dcd0af568b0cf583645c8a317dd12e344b1c72a 523d939ef98fd712632d93a5a2b588e477a7565e)
+# Reuse the exact existing persistent Samsung snapshot; never re-download it.
+samsung_root="$HOME/.cache/kernel_samsung_gts4l/migration414-sources"
+samsung_cache="$samsung_root/samsung-$base.git"
+test "$(findmnt -n -o FSTYPE -T "$samsung_root")" != tmpfs
+test "$(git -C "$samsung_cache" rev-parse --is-bare-repository)" = true
+test "$(git -C "$samsung_cache" rev-parse refs/heads/pinned)" = "$base"
+git -C "$samsung_cache" cat-file -e "$base^{commit}"
+echo "PERSISTENT CACHE HIT: Samsung $base (no network fetch)"
 cache_root="$HOME/.cache/kernel_samsung_gts4l/incremental-upstream"
 mkdir -p "$cache_root"
 case "$(findmnt -n -o FSTYPE -T "$cache_root")" in
@@ -41,13 +49,31 @@ mkdir -p "$ram"
 test "$(findmnt -n -o FSTYPE -T "$ram")" = tmpfs
 exec 9>"$ram/merge.lock"
 flock 9
-work="$ram/work-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-mkdir "$work"
-git init -q "$work"
+work="$ram/work-$base"
+mkdir -p "$work"
+if [[ ! -d "$work/.git" ]]; then git init -q "$work"; fi
 git -C "$work" config user.name 'SM-T830 release integration'
 git -C "$work" config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-git -C "$work" fetch --depth=1 --no-tags --update-shallow "$GITHUB_WORKSPACE" "$GITHUB_SHA"
+if ! git -C "$work" cat-file -e "$base^{commit}" 2>/dev/null; then
+    echo 'RAM CACHE MISS: restore Samsung from existing persistent source'
+    git -C "$work" fetch --depth=1 --no-tags --update-shallow "$samsung_cache" "$base"
+else
+    echo 'RAM CACHE HIT: Samsung'
+fi
+git -C "$work" update-ref refs/cache/samsung "$base"
+# Branch metadata and new blobs only; existing Samsung blobs already in RAM.
+# Public fork fetch uses the same URL as checkout, but no write credentials.
+git -C "$work" config remote.origin.url "https://github.com/$GITHUB_REPOSITORY.git"
+git -C "$work" config remote.origin.promisor true
+git -C "$work" config remote.origin.partialclonefilter blob:none
+if ! GIT_NO_LAZY_FETCH=1 git -C "$work" cat-file -e "$GITHUB_SHA^{commit}" 2>/dev/null; then
+    git -C "$work" fetch --depth=1 --no-tags --filter=blob:none origin "$GITHUB_SHA"
+fi
+# Dedicated worktree: discard previous failed merge state, not cached objects.
+git -C "$work" reset --hard "$GITHUB_SHA"
 git -C "$work" checkout --detach "$GITHUB_SHA"
+git -C "$work" clean -fdx
+test "$(git -C "$work" rev-parse HEAD)" = "$GITHUB_SHA"
 git -C "$work" fetch --depth=1 --no-tags --update-shallow "$cache" \
     '+refs/heads/v4.*:refs/remotes/upstream/v4.*'
 cd "$work"
@@ -126,8 +152,16 @@ for i in 1 2 3; do
         -m "Three-way source merge; compilation trial; physical boot unverified."
     candidate="$(git rev-parse HEAD)"
     printf 'candidate=%s\n' "$candidate" >> "$stage/manifest.txt"
-    out="$ram/out-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$new"
-    mkdir "$out"
+    out="$ram/out-$base-$new"
+    toolchain_id="$(sha256sum "$TOOLCHAIN/bin/aarch64-linux-gnu-gcc" | cut -d ' ' -f1):$(gcc -dumpfullversion -dumpversion)"
+    if [[ ! -f "$out/toolchain-id" ]] || [[ "$(cat "$out/toolchain-id")" != "$toolchain_id" ]]; then
+        rm -rf -- "$out"
+        mkdir -p "$out"
+        printf '%s\n' "$toolchain_id" > "$out/toolchain-id"
+        echo "Kbuild: clean output for $new"
+    else
+        echo "Kbuild: reusing existing output for $new"
+    fi
     if ! make O="$out" "$cfg" > "$stage/config.log" 2>&1; then
         cat "$stage/config.log"
         printf 'status=config-failed\n' > "$stage/result.txt"
