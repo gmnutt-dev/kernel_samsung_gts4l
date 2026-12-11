@@ -54,6 +54,13 @@ mkdir -p "$work"
 if [[ ! -d "$work/.git" ]]; then git init -q "$work"; fi
 git -C "$work" config user.name 'SM-T830 release integration'
 git -C "$work" config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+# Allow exhaustive rename detection for all cumulative comparisons.
+# Local configuration only: do not modify runner-wide Git settings.
+git -C "$work" config --local diff.renames true
+git -C "$work" config --local merge.renames true
+git -C "$work" config --local diff.renameLimit 20000
+git -C "$work" config --local merge.renameLimit 20000
+printf 'Rename detection limits: diff=%s merge=%s\n' "$(git -C "$work" config --local diff.renameLimit)" "$(git -C "$work" config --local merge.renameLimit)"
 if ! git -C "$work" cat-file -e "$base^{commit}" 2>/dev/null; then
     echo 'RAM CACHE MISS: restore Samsung from existing persistent source'
     git -C "$work" fetch --depth=1 --no-tags --update-shallow "$samsung_cache" "$base"
@@ -98,6 +105,8 @@ for i in 1 2 3; do
     git diff --name-status "${revs[0]}" "${revs[$i]}" > "$report/upstream-files.tsv"
     rc=0
     git -c merge.conflictStyle=diff3 -c rerere.enabled=false cherry-pick --no-commit "$delta" > "$stage/merge.log" 2>&1 || rc=$?
+    # Capture any skipped exhaustive rename detection as an audit limitation.
+    grep -iE "rename detection was skipped|renameLimit variable" "$stage/merge.log" > "$report/rename-warnings.txt" || true
     git diff --name-only --diff-filter=U -z > "$stage/conflicts.z"
     git diff --name-only --diff-filter=U > "$report/conflicts.txt"
     git ls-files -u > "$report/unmerged-index.txt"
@@ -159,6 +168,10 @@ with comparison.open('a') as f: f.write('\t'.join(map(str,row))+'\n')
 print('\t'.join(map(str,row)), flush=True)
 if status == 'merge-error': sys.exit(3)
 PY
+    if [[ -s "$report/rename-warnings.txt" ]]; then
+        printf "WARNING: %s merge rename detection incomplete\n" "$new"
+        cat "$report/rename-warnings.txt"
+    fi
     # Each trial gets independent source state. Conflicts are an audit result,
     # not an infrastructure failure. Never commit or push any merged source.
 done
