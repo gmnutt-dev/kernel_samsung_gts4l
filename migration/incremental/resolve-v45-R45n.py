@@ -66,7 +66,8 @@ for line in rules.splitlines():
         assert b'%p ' in t
         v=t.replace(b'%p ',b'%pK ')
     elif kind=='dwc3':
-        assert a in o and b'dwc3-of-simple.o' in t
+        assert o==a.rstrip(b'\n')+b' dwc3-msm.o dbm.o\n'
+        assert t==b'obj-$(CONFIG_USB_DWC3_OF_SIMPLE)\t+= dwc3-of-simple.o\n'
         v=o+t
     elif kind=='ti':
         v=o.replace(b'RX_BA_WIN_SIZE_CHANGE_EVENT_ID;',b'RX_BA_WIN_SIZE_CHANGE_EVENT_ID |\n\t\tFW_LOGGER_INDICATION;')
