@@ -88,95 +88,34 @@ cd "$work"
     printf 'samsung_base=%s\nworkflow_head=%s\nmode=independent-cumulative-audit\n' "$base" "$GITHUB_SHA"
     for i in "${!tags[@]}"; do printf '%s=%s\n' "${tags[$i]}" "${revs[$i]}"; done
 } > "$publish/manifest.txt"
-printf 'release\tupstream_changes\tconflicted_paths\ttext_conflict_blocks\tpaths_without_text_markers\tarm64_paths\tmm_paths\tinclude_paths\tstatus\n' > "$publish/comparison.tsv"
-for i in 1 2 3; do
-    new="${tags[$i]}"
-    git cherry-pick --quit
-    git reset --hard "$base"
-    git clean -fdx
-    test "$(git rev-parse HEAD)" = "$base"
-    test -z "$(git status --porcelain)"
-    stage="$dest/$new"
-    report="$publish/$new"
-    mkdir -p "$stage" "$report"
-    delta="$(printf 'Cumulative upstream release delta v4.4 to %s\n' "$new" | git commit-tree "${revs[$i]}^{tree}" -p "${revs[0]}")"
-    printf 'vendor_base=%s\nupstream_base=%s\nupstream_target=%s\nsynthetic_delta=%s\n' "$base" "${revs[0]}" "${revs[$i]}" "$delta" > "$report/manifest.txt"
-    git diff --stat "${revs[0]}" "${revs[$i]}" > "$report/upstream-stat.txt"
-    git diff --name-status "${revs[0]}" "${revs[$i]}" > "$report/upstream-files.tsv"
-    rc=0
-    git -c merge.conflictStyle=diff3 -c rerere.enabled=false cherry-pick --no-commit "$delta" > "$stage/merge.log" 2>&1 || rc=$?
-    # Capture any skipped exhaustive rename detection as an audit limitation.
-    grep -iE "rename detection was skipped|renameLimit variable" "$stage/merge.log" > "$report/rename-warnings.txt" || true
-    git diff --name-only --diff-filter=U -z > "$stage/conflicts.z"
-    git diff --name-only --diff-filter=U > "$report/conflicts.txt"
-    git ls-files -u > "$report/unmerged-index.txt"
-    git status --porcelain=v1 > "$stage/status.txt"
-    git diff --cc > "$stage/conflict-diff.txt"
-    git diff --cached --stat > "$stage/staged-stat.txt"
-    git diff --cached --binary --full-index > "$stage/staged-diff.patch"
-    git ls-files -u -z > "$stage/unmerged-index.z"
-    mkdir "$stage/conflict-blobs"
-    while IFS= read -r -d '' entry; do
-        meta="${entry%%$'\t'*}"
-        path="${entry#*$'\t'}"
-        read -r mode oid slot <<< "$meta"
-        file="$stage/conflict-blobs/$slot/$path"
-        mkdir -p "$(dirname "$file")"
-        if [[ "$mode" == 160000 ]]; then printf '%s\n' "$oid" > "$file"; else git cat-file blob "$oid" > "$file"; fi
-    done < "$stage/unmerged-index.z"
-    python3 - "$stage" "$report" "$publish/comparison.tsv" "$new" "$rc" <<'PY'
-import sys, pathlib, collections, re, csv
-stage, report, comparison = map(pathlib.Path, sys.argv[1:4])
-release, rc = sys.argv[4], int(sys.argv[5])
-paths = [p.decode('utf-8','surrogateescape') for p in (stage/'conflicts.z').read_bytes().split(b'\0') if p]
-status = 'conflicts' if paths else ('merge-error' if rc else 'clean')
-if paths and not rc:
-    status = 'merge-error'
-slots = collections.defaultdict(dict)
-for entry in (stage/'unmerged-index.z').read_bytes().split(b'\0'):
-    if not entry: continue
-    meta, p = entry.split(b'\t',1)
-    mode, oid, slot = meta.decode().split()
-    slots[p.decode('utf-8','surrogateescape')][slot] = (mode,oid)
-groups = collections.Counter()
-blocks = collections.Counter()
-zero = 0
-with (report/'conflict-metrics.tsv').open('w',encoding='utf-8',errors='backslashreplace',newline='') as f:
-    w = csv.writer(f,delimiter='\t',lineterminator='\n')
-    w.writerow(['path','subsystem','marker_blocks','index_stages','vendor_lines','upstream_lines','vendor_upstream_identical'])
-    for p in paths:
-        group = '/'.join(p.split('/')[:2]) if p.startswith(('arch/','drivers/','fs/','include/','net/','tools/','sound/')) else p.split('/')[0]
-        groups[group] += 1
-        path = pathlib.Path(p)
-        count = 0
-        if path.is_file() and not path.is_symlink():
-            count = len(re.findall(rb'(?m)^<{7}(?: |$)',path.read_bytes()))
-        blocks[group] += count
-        zero += count == 0
-        def lines(slot):
-            v = stage/'conflict-blobs'/slot/p
-            return len(v.read_bytes().splitlines()) if v.is_file() else ''
-        d = slots[p]
-        w.writerow([p,group,count,','.join(sorted(d)),lines('2'),lines('3'),int('2' in d and '3' in d and d['2']==d['3'])])
-with (report/'subsystems.tsv').open('w') as f:
-    f.write('subsystem\tconflicted_paths\ttext_conflict_blocks\n')
-    for g,n in groups.most_common(): f.write(f'{g}\t{n}\t{blocks[g]}\n')
-nup = len((report/'upstream-files.tsv').read_text().splitlines())
-row = [release,nup,len(paths),sum(blocks.values()),zero,sum(p.startswith('arch/arm64/') for p in paths),sum(p.startswith('mm/') for p in paths),sum(p.startswith('include/') for p in paths),status]
-with comparison.open('a') as f: f.write('\t'.join(map(str,row))+'\n')
-(report/'result.txt').write_text(f'release={release}\nstatus={status}\ncherry_pick_exit={rc}\nconflicted_paths={len(paths)}\ntext_conflict_blocks={sum(blocks.values())}\nfull_diagnostics={stage}\n')
-print('\t'.join(map(str,row)), flush=True)
-if status == 'merge-error': sys.exit(3)
-PY
-    if [[ -s "$report/rename-warnings.txt" ]]; then
-        printf "WARNING: %s merge rename detection incomplete\n" "$new"
-        cat "$report/rename-warnings.txt"
-    fi
-    # Each trial gets independent source state. Conflicts are an audit result,
-    # not an infrastructure failure. Never commit or push any merged source.
-done
-git cherry-pick --quit
-git reset --hard "$base"
-git clean -fdx
-cat "$publish/comparison.tsv"
-echo "Completed independent v4.5, v4.6 and v4.7 source audits. No compilation or source push."
+# R45a: replay the exact cumulative v4.5 merge and stage only proven
+# resolutions. Keep all clean upstream changes in the index.
+new=v4.5
+stage="$dest/$new"
+report="$publish/$new"
+mkdir -p "$stage" "$report"
+test "$(git rev-parse HEAD)" = "$base"
+test -z "$(git status --porcelain)"
+delta="$(printf 'Cumulative upstream release delta v4.4 to v4.5\n' | git commit-tree "${revs[1]}^{tree}" -p "${revs[0]}")"
+rc=0
+git -c merge.conflictStyle=diff3 -c rerere.enabled=false cherry-pick --no-commit "$delta" > "$stage/merge.log" 2>&1 || rc=$?
+git diff --name-only --diff-filter=U > "$report/conflicts-before.txt"
+git ls-files -u > "$stage/unmerged-before.txt"
+test -s "$report/conflicts-before.txt"
+test "$rc" -ne 0
+if grep -iE 'rename detection was skipped|renameLimit variable' "$stage/merge.log" > "$report/rename-warnings.txt"; then
+    echo "Incomplete rename detection; refusing to stage resolutions"
+    exit 3
+fi
+python3 "$GITHUB_WORKSPACE/migration/incremental/resolve-v45.py" "$base" "${revs[0]}" "${revs[1]}" "$stage" "$report"
+git diff --name-only --diff-filter=U > "$report/conflicts-remaining.txt"
+git ls-files -u > "$report/unmerged-index.txt"
+git diff --cached --stat > "$stage/staged-stat.txt"
+git diff --cached --binary --full-index > "$stage/staged-diff.patch"
+git diff --cc > "$stage/conflict-diff.txt"
+git status --porcelain=v1 > "$stage/status.txt"
+printf 'remaining=%s\nfull_diagnostics=%s\n' "$(wc -l < "$report/conflicts-remaining.txt")" "$stage" >> "$report/result.txt"
+# Preserve the staged resolution and unresolved merge on the runner. No
+# compilation or push until the remaining conflicts have been reviewed.
+echo "R45a staged resolutions retained in $work"
+cat "$report/result.txt"

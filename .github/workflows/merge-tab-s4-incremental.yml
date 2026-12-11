@@ -1,4 +1,4 @@
-name: SM-T830 cumulative upstream merge audit
+name: SM-T830 Linux 4.5 conflict reconciliation
 on:
   push:
     branches:
@@ -26,7 +26,7 @@ jobs:
           fetch-depth: 1
           sparse-checkout: migration/incremental
           persist-credentials: false
-      - name: Audit independent cumulative release merges
+      - name: Replay 4.5 merge and stage verified resolutions
         shell: bash
         run: |
           set -euo pipefail
@@ -34,14 +34,14 @@ jobs:
           dest="$ARTIFACT_ROOT/incremental-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           mkdir -p "$dest"
           test "$(findmnt -n -o FSTYPE -T "$dest")" = tmpfs
-          printf 'SOURCE MERGE AUDIT ONLY. DO NOT FLASH.\n' > "$dest/DO-NOT-FLASH.txt"
+          printf 'PARTIAL SOURCE RESOLUTION ONLY. DO NOT FLASH.\n' > "$dest/DO-NOT-FLASH.txt"
           bash -n migration/incremental/merge-releases.sh
           bash migration/incremental/merge-releases.sh "$dest" 2>&1 | tee "$dest/build.log"
-      - name: Publish compact comparison reports
+      - name: Publish reconciliation report and focused source bundle
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: SM-T830-cumulative-audit-${{ github.run_number }}-${{ github.run_attempt }}
+          name: SM-T830-v45-R45a-resolution-${{ github.run_number }}-${{ github.run_attempt }}
           path: ${{ env.ARTIFACT_ROOT }}/incremental-${{ github.run_id }}-${{ github.run_attempt }}/summary/
           if-no-files-found: warn
           compression-level: 6
