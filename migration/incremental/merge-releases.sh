@@ -85,7 +85,7 @@ for i in "${!tags[@]}"; do
 done
 cd "$work"
 {
-    printf 'samsung_base=%s\nworkflow_head=%s\nmode=R45e-reconciliation\n' "$base" "$GITHUB_SHA"
+    printf 'samsung_base=%s\nworkflow_head=%s\nmode=R45f-reconciliation\n' "$base" "$GITHUB_SHA"
     for i in "${!tags[@]}"; do printf '%s=%s\n' "${tags[$i]}" "${revs[$i]}"; done
 } > "$publish/manifest.txt"
 # R45a: replay the exact cumulative v4.5 merge and stage only proven
@@ -112,6 +112,7 @@ python3 "$GITHUB_WORKSPACE/migration/incremental/resolve-v45-blocks.py" "$stage"
 python3 "$GITHUB_WORKSPACE/migration/incremental/resolve-v45-R45c.py" "$stage" "$report"
 python3 "$GITHUB_WORKSPACE/migration/incremental/resolve-v45-R45d.py" "$base" "${revs[0]}" "${revs[1]}" "$stage" "$report"
 python3 "$GITHUB_WORKSPACE/migration/incremental/resolve-v45-R45e.py" "$base" "${revs[0]}" "${revs[1]}" "$stage" "$report"
+python3 "$GITHUB_WORKSPACE/migration/incremental/resolve-v45-R45f.py" "$stage" "$report" "${revs[0]}" "$base" "${revs[1]}"
 git diff --name-only --diff-filter=U > "$report/conflicts-remaining.txt"
 git ls-files -u > "$report/unmerged-index.txt"
 git diff --cached --stat > "$stage/staged-stat.txt"
@@ -121,5 +122,5 @@ git status --porcelain=v1 > "$stage/status.txt"
 printf 'remaining=%s\nfull_diagnostics=%s\n' "$(wc -l < "$report/conflicts-remaining.txt")" "$stage" >> "$report/result.txt"
 # Preserve the staged resolution and unresolved merge on the runner. No
 # compilation or push until the remaining conflicts have been reviewed.
-echo "R45e staged and partial resolutions retained in $work"
+echo "R45f staged and partial resolutions retained in $work"
 cat "$report/result.txt"
