@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """R45d: preserve complete superseding backports and repair false rename matches."""
-import collections,csv,pathlib,re,subprocess,sys,zipfile
+import collections,csv,hashlib,pathlib,re,subprocess,sys,zipfile
 vendor,old,new=sys.argv[1:4]
 stage,report=map(pathlib.Path,sys.argv[4:])
 def git(*args):
@@ -58,9 +58,29 @@ rename_group={
  '1','cf83e61cd3b59436eb75d30b76f590d4e4b7f7b8',None,
  'Both trees deleted the legacy PSCI assembly in favor of SMCCC; retain deletion.')
 }
+# The synthetic delta commit has a fresh timestamp on each replay. Its
+# abbreviated ID is embedded in the eight-character conflict markers, so
+# the generated blob ID is not reproducible. Verify every byte except that
+# exact marker-label ID, using the normalized SHA256 from the R45c artifact.
+synthetic_paths=('arch/arm/kernel/paravirt.c','arch/arm64/kernel/vdso32/vdso.S')
+synthetic_oids=[]
 for path,(ids,slot,oid,source,reason) in rename_group.items():
     assert tuple(tree(r,path) for r in (old,vendor,new))==ids,path
-    assert before[path]=={slot:('100644',oid)},(path,before[path])
+    assert set(before[path])=={slot},(path,before[path])
+    mode,actual=before[path][slot]
+    assert mode=='100644',(path,mode)
+    if path in synthetic_paths:
+        raw=git('cat-file','blob',actual)
+        normalized,n=re.subn(rb'(?m)^(\|{8} parent of |>{8} )[0-9a-f]+( \(Cumulative upstream release delta v4\.4 to v4\.5\):)',rb'\g<1>DELTA\g<2>',raw)
+        assert n==8,(path,n)
+        assert hashlib.sha256(normalized).hexdigest()=='63c3b299d4b1634ee7d59c8ccbfedb895ac858ff22dc44a78122ef557e2ea45b',(path,actual)
+        synthetic_oids.append(actual)
+    else:
+        assert actual==oid,(path,actual)
+assert len(synthetic_oids)==2 and len(set(synthetic_oids))==1,synthetic_oids
+# Only modify the rename group after all original trees and generated
+# intermediate contents have been validated.
+for path,(ids,slot,oid,source,reason) in rename_group.items():
     if source:
         target=ids[1 if source==vendor else 2]
         stage_from(source,path,target)
