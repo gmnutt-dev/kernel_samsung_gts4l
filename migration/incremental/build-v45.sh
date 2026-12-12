@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# B45b: compile the exact verified R45cz checkpoint, without replaying
-# the migration, tuning memory, changing source, or making a flashable image.
+# B45c: diagnose the verified R45cz checkpoint and test a single DMA repair.
+# No replay, memory tuning, persistent checkpoint change or flashable image.
 set -euo pipefail
 dest="$(realpath "$1")"
 report="$dest/summary"
@@ -120,6 +120,149 @@ git -C "$src" checkout --detach --force "$checkpoint"
 git -C "$src" clean -fdx
 test -z "$(git -C "$src" status --porcelain)"
 test "$(git -C "$src" write-tree)" = "$tree"
+# Capture exact three-way source evidence before modifying the candidate.
+phase=source-evidence
+evidence="$report/source-evidence"
+mkdir -p "$evidence"
+paths=(
+  include/linux/dma-mapping.h arch/arm64/include/asm/dma-mapping.h
+  include/asm-generic/dma-mapping-common.h include/asm-generic/dma-mapping-broken.h
+  arch/arm64/mm/dma-mapping.c include/linux/devpts_fs.h fs/devpts/inode.c
+  drivers/tty/pty.c drivers/tty/tty_io.c include/linux/tty.h
+  kernel/events/core.c include/linux/perf_event.h
+  net/unix/af_unix.c include/net/af_unix.h net/sched/sch_api.c
+  fs/erofs/inode.c include/linux/fs.h fs/f2fs/f2fs.h
+  fs/f2fs/checkpoint.c fs/f2fs/super.c include/trace/events/f2fs.h include/linux/wait.h
+  include/linux/interrupt.h kernel/softirq.c drivers/firmware/psci.c
+  net/ipv4/inet_fragment.c include/net/inet_frag.h
+  drivers/gpio/gpiolib.c drivers/gpio/qpnp-pin.c drivers/gpio/gpio-msm-smp2p.c
+  drivers/pinctrl/qcom/pinctrl-wcd.c include/linux/gpio/driver.h
+  include/media/media-entity.h include/uapi/linux/media.h
+  drivers/media/platform/msm/camera_v2/sensor/ir_led/msm_ir_led.c
+  drivers/media/platform/msm/camera_v2/sensor/ois/msm_ois.c
+  drivers/media/platform/msm/camera_v2/sensor/msm_sensor_init.c
+  drivers/media/platform/msm/camera_v2/sensor/msm_sensor_driver.c
+  sound/soc/msm/msm-cpe-lsm.c include/sound/soc.h
+  drivers/net/wireguard/socket.c include/net/ipv6.h include/net/addrconf.h
+  drivers/staging/android/ion/ion_cma_heap.c
+  drivers/usb/gadget/configfs.c drivers/usb/gadget/udc/core.c
+  include/linux/usb/gadget.h drivers/usb/dwc3/Makefile drivers/usb/dwc3/Kconfig
+  drivers/usb/dwc3/dwc3-qcom.c drivers/usb/dwc3/dwc3-msm.c
+)
+printf 'version\tpath\tblob\n' > "$evidence/index.tsv"
+for label in vendor upstream reconciled; do
+    case "$label" in vendor) rev="$base";; upstream) rev="$upstream";; reconciled) rev="$checkpoint";; esac
+    for path in "${paths[@]}"; do
+        if blob=$(git -C "$src" rev-parse --verify "$rev:$path" 2>/dev/null); then
+            mkdir -p "$evidence/$label/$(dirname "$path")"
+            git -C "$src" show "$rev:$path" > "$evidence/$label/$path"
+            printf '%s\t%s\t%s\n' "$label" "$path" "$blob" >> "$evidence/index.tsv"
+        else
+            printf '%s\t%s\tabsent\n' "$label" "$path" >> "$evidence/index.tsv"
+        fi
+    done
+done
+pattern='get_dma_ops\(|pts_sb_from_inode|devpts_add_ref|orphans_remove|perf_wq|EVENT_OWNER_KERNEL|unix_detach_fds|unix_destruct_scm|unix_attach_fds|follow_link|put_link|wq_has_sleeper|f2fs_sync_dirty_inodes|BLOCK_IOPOLL_SOFTIRQ|__invoke_psci_fn_|skb_free|media_entity_init|MEDIA_ENT_T_V4L2_SUBDEV|ipv6_dst_lookup|tty_paranoia_check|dma_alloc_nonconsistent|dma_mmap_nonconsistent|usb_udc_attach_driver|dwc3-qcom'
+for label in vendor upstream reconciled; do
+    printf '\n=== B45c SOURCE EVIDENCE %s ===\n' "$label"
+    if [[ -d "$evidence/$label" ]]; then
+        grep -rnE -C 2 "$pattern" "$evidence/$label" || test "$?" -eq 1
+    fi
+done > "$report/source-symbol-contexts.txt"
+cat "$report/source-symbol-contexts.txt"
+phase=dma-const-repair
+# Refuse to patch if the observed 16 declarations are not present verbatim.
+python3 - "$src" <<'PY'
+import pathlib, re, sys
+root = pathlib.Path(sys.argv[1])
+p = root / 'include/linux/dma-mapping.h'
+arch = (root / 'arch/arm64/include/asm/dma-mapping.h').read_text()
+if not re.search(r'\bconst\s+struct\s+dma_map_ops\s*\*\s*get_dma_ops\s*\(', arch):
+    raise SystemExit('ARM64 get_dma_ops const contract not found')
+old = p.read_bytes()
+pattern = rb'(?m)^([ \t]*)struct dma_map_ops \*ops = get_dma_ops\(dev\);([ \t]*) "$src" O="$out" "$defconfig" 2>&1 | tee "$report/config.log"
+configure_gcc "$out" merged
+cp "$out/.config" "$report/kernel.config"
+make -s -C "$src" O="$out" kernelrelease > "$report/kernelrelease.txt" 2> "$report/kernelrelease.stderr"
+python3 "$src/scripts/diffconfig" "$report/vendor-generated.config" "$report/kernel.config" > "$report/config-diff.txt"
+python3 - "$report" <<'PY'
+import pathlib, re, sys
+p = pathlib.Path(sys.argv[1])
+def read(path):
+    result = {}
+    for line in path.read_text().splitlines():
+        m = re.fullmatch(r'(CONFIG_[A-Za-z0-9_]+)=(.*)', line)
+        if m:
+            result[m[1]] = m[2]
+        else:
+            m = re.fullmatch(r'# (CONFIG_[A-Za-z0-9_]+) is not set', line)
+            if m:
+                result[m[1]] = 'n'
+    return result
+old, new = map(read, (p/'vendor-generated.config', p/'kernel.config'))
+critical = '''ARM64 ARCH_MSM8998 SEC_GTS4LWIFI_PROJECT MACH_GTS4LWIFI_XX COMPAT ANDROID_BINDER_IPC ANDROID_BINDERFS IKCONFIG IKCONFIG_PROC SWAP ZRAM PSI CGROUPS MEMCG MEMCG_SWAP CGROUP_BPF SCHEDTUNE QCOM_KGSL ARM_SMMU MSM_SMEM MSM_SMP2P SCSI_UFSHCD SCSI_UFS_QCOM MMC_SDHCI_MSM CFG80211 WLAN USB_DWC3 USB_DWC3_QCOM EXT4_FS F2FS_FS EXFAT_FS BUILD_ARM64_APPENDED_DTB_IMAGE IMG_GZ_DTB RANDOMIZE_BASE RELOCATABLE MODULES MODVERSIONS ZSWAP DIRECT_RECLAIM_FILE_PAGES_ONLY LTO LTO_CLANG LTO_NONE THINLTO'''.split()
+changes = []
+rows = ['symbol\tvendor\tmerged\tstatus']
+for name in critical:
+    k = 'CONFIG_' + name
+    a, b = old.get(k, 'absent'), new.get(k, 'absent')
+    status = 'unchanged' if a == b else 'changed'
+    if a != b:
+        changes.append(k)
+    rows.append(f'{k}\t{a}\t{b}\t{status}')
+(p/'critical-config.tsv').write_text('\n'.join(rows)+'\n')
+(p/'critical-config-changes.txt').write_text('\n'.join(changes)+('\n' if changes else ''))
+with (p/'result.txt').open('a') as f:
+    f.write(f'critical_config_changes={len(changes)}\n')
+PY
+# Continue even if configuration drift is detected, to collect compiler
+# diagnostics. Such a result cannot pass the integration gate.
+phase=compile
+rc=0
+make -C "$src" O="$out" -k -j"$jobs" Image.gz-dtb 2>&1 | tee "$report/compile.log" || rc=$?
+printf 'compile_exit=%s\n' "$rc" >> "$report/result.txt"
+cp "$out/.config" "$report/kernel.config"
+if (( rc != 0 )); then exit "$rc"; fi
+phase=output-validation
+test -s "$out/arch/arm64/boot/Image.gz"
+test -s "$out/arch/arm64/boot/Image.gz-dtb"
+gzip -t "$out/arch/arm64/boot/Image.gz"
+test "$(stat -c %s "$out/arch/arm64/boot/Image.gz-dtb")" -gt "$(stat -c %s "$out/arch/arm64/boot/Image.gz")"
+cmp -n "$(stat -c %s "$out/arch/arm64/boot/Image.gz")" "$out/arch/arm64/boot/Image.gz" "$out/arch/arm64/boot/Image.gz-dtb"
+test -s "$out/vmlinux"
+"$TOOLCHAIN/bin/aarch64-linux-gnu-readelf" -h "$out/vmlinux" > "$report/vmlinux-header.txt"
+grep -q 'AArch64' "$report/vmlinux-header.txt"
+test -z "$(git -C "$src" status --porcelain --untracked-files=no)"
+# Record hashes, but leave the binaries on the runner. This phase is not
+# intended to produce flashable packages or to authorize a device test.
+sha256sum "$out/arch/arm64/boot/Image.gz" "$out/arch/arm64/boot/Image.gz-dtb" "$out/vmlinux" > "$report/image-sha256.txt"
+printf 'image_validation=passed\n' >> "$report/result.txt"
+phase=config-gate
+test ! -s "$report/critical-config-changes.txt"
+printf 'integration_build_gate=passed\n' >> "$report/result.txt"
+phase=complete
+
+matches = list(re.finditer(pattern, old))
+lines = [old.count(b'\n', 0, m.start()) + 1 for m in matches]
+expected = [130,149,165,183,195,209,221,233,273,285,328,345,363,385,447,460]
+if lines != expected:
+    raise SystemExit('Unexpected DMA declaration sites: ' + str(lines))
+new = re.sub(pattern, rb'\1const struct dma_map_ops *ops = get_dma_ops(dev);\2', old)
+p.write_bytes(new)
+print('B45c: corrected 16 DMA const declaration sites:', lines)
+PY
+git -C "$src" diff --check
+test "$(git -C "$src" diff --name-only)" = include/linux/dma-mapping.h
+git -C "$src" diff --binary > "$report/B45c-dma-const.patch"
+git -C "$src" add -- include/linux/dma-mapping.h
+candidate_tree=$(git -C "$src" write-tree)
+candidate=$(printf 'B45c: preserve ARM64 DMA operations const qualification\n' | git -C "$src" -c user.name='Kernel integration diagnostic' -c user.email='kernel-integration@localhost' commit-tree "$candidate_tree" -p "$checkpoint")
+git -C "$src" checkout --detach --force "$candidate"
+test -z "$(git -C "$src" status --porcelain)"
+test "$(git -C "$src" rev-parse HEAD^)" = "$checkpoint"
+printf 'candidate=%s\ncandidate_tree=%s\ndma_const_sites=16\n' "$candidate" "$candidate_tree" >> "$report/manifest.txt"
+printf 'dma_const_repair=applied\n' >> "$report/result.txt"
+
 phase=merged-config
 make -C "$src" O="$out" "$defconfig" 2>&1 | tee "$report/config.log"
 configure_gcc "$out" merged
