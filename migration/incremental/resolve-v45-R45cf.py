@@ -31,7 +31,6 @@ choices={
  'drivers/usb/dwc3/gadget.c':{1,8,11},
  'drivers/gpu/drm/i915/intel_pm.c':None,
  'sound/pci/hda/hda_intel.c':None,
- 'net/batman-adv/hard-interface.c':None,
 }
 clean_paths=[]
 def transform(p,b):
@@ -129,13 +128,10 @@ def transform(p,b):
         assert out.count(b'I915_WRITE(RM_TIMEOUT, MMIO_TIMEOUT_US(950));')==1 and out.count(b'PWM1_GATING_DIS | PWM2_GATING_DIS')==1
         assert b'i915_rc6_ctx_wa_cleanup(to_i915(dev));\n\n\tif (!i915.enable_rc6)\n\t\tintel_runtime_pm_put(dev_priv);' in out
     if p=='sound/pci/hda/hda_intel.c':assert b'#define AZX_DCAPS_PRESET_NVIDIA \\\n\t(AZX_DCAPS_NO_MSI | AZX_DCAPS_CORBRP_SELF_CLEAR |\\' in out
-    if p=='net/batman-adv/hard-interface.c':
-        assert out.count(b'netdev_master_upper_dev_link(hard_iface->net_dev, soft_iface);')==1 and b'bat_priv->num_ifaces >= UINT_MAX' in out
     return out
 
 before=index()
 assert len(before)==119
-assert re.search(rb'int netdev_master_upper_dev_link\(struct net_device \*dev,\s*struct net_device \*upper_dev\);',pathlib.Path('include/linux/netdevice.h').read_bytes())
 assert b'config ARC_HAS_LLSC' in pathlib.Path('arch/arc/Kconfig').read_bytes()
 assert b'free_drv_configs' in pathlib.Path('include/linux/perf_event.h').read_bytes()
 records=[];out={};complete=set();clean_out={};blocks=0
@@ -158,8 +154,8 @@ for p in sorted(clean_paths):
     records.append((p,0,0,'clean','-',digest(b),digest(o)))
     clean_out[p]=o
 manifest='\n'.join('\t'.join(map(str,r)) for r in records)+'\n'
-assert hashlib.sha256(manifest.encode()).hexdigest()=='27f95a4992551514cd5486e047931f473d64ae797c79eee7d899081d721b6324','R45cf aggregate source/index/output identity mismatch'
-assert len(out)==15 and len(complete)==10 and blocks==33 and len(clean_out)==0
+assert hashlib.sha256(manifest.encode()).hexdigest()=='acdae73df5307c77f29760b5b25dbbfa0e958297936594b7b8a04a7fc3c73f8d','R45cf aggregate source/index/output identity mismatch'
+assert len(out)==14 and len(complete)==9 and blocks==32 and len(clean_out)==0
 for p,b in out.items():
     pathlib.Path(p).write_bytes(b)
     if p in complete:subprocess.run(['git','add','--',p],check=True)
@@ -174,7 +170,7 @@ remaining_blocks=0
 for p in after:
     f=pathlib.Path(p)
     if f.is_file() and not f.is_symlink():remaining_blocks+=len(re.findall(rb'(?m)^<{7,}(?= |$)',f.read_bytes()))
-assert len(after)==109 and remaining_blocks==464,(len(after),remaining_blocks)
+assert len(after)==110 and remaining_blocks==465,(len(after),remaining_blocks)
 summary=(f'R45cf_staged_files={len(complete)}\nR45cf_partial_files={len(out)-len(complete)}\nR45cf_reviewed_blocks={blocks}\nR45cf_clean_duplicate_files={len(clean_out)}\nR45cf_remaining_conflicted_files={len(after)}\nR45cf_remaining_text_blocks={remaining_blocks}\n')
 with (report/'result.txt').open('a') as f:f.write(summary)
 
@@ -230,7 +226,7 @@ with zipfile.ZipFile(report/'next-review.zip','w',compression=zipfile.ZIP_DEFLAT
             if mode in ('100644','100755'):add(slot+'/'+p,git('cat-file','blob',oid))
         f=pathlib.Path(p)
         if f.is_file() and not f.is_symlink():add('merged/'+p,f.read_bytes())
-    for p in sorted({'include/linux/memcontrol.h','include/linux/mm.h','include/linux/mm_types.h','include/linux/rmap.h','include/linux/swap.h','include/linux/huge_mm.h','include/linux/page-flags.h','include/linux/fs.h','include/linux/radix-tree.h','include/linux/mempolicy.h'}):
+    for p in sorted({'include/linux/memcontrol.h','include/linux/mm.h','include/linux/mm_types.h','include/linux/rmap.h','include/linux/swap.h','include/linux/huge_mm.h','include/linux/page-flags.h','include/linux/fs.h','include/linux/radix-tree.h','include/linux/mempolicy.h','include/linux/netdevice.h','net/core/dev.c','include/linux/perf_event.h','arch/arc/Kconfig'}):
         for i,rev in enumerate((old,vendor,new),1):
             item=original_trees[rev].get(p)
             if item and item[0] in ('100644','100755'):add(f'original/{i}/{p}',git('cat-file','blob',item[1]))
