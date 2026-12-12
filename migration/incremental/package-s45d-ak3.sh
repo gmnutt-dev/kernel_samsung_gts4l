@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
+trap 'rc=$?; printf "ERROR: packaging line %s (exit %s): %s\n" "$LINENO" "$rc" "$BASH_COMMAND" >&2; exit "$rc"' ERR
 dest="$(realpath "$1")"
 report="$dest/summary"
 mkdir -p "$report" "$dest/package"
@@ -15,6 +16,19 @@ ref=refs/heads/integrated/v4.5-s45d-49029316233-1
 akcommit=41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1
 exec 9>"$ram/merge.lock"
 flock 9
+printf "Run 130 manifest and result preflight:\n"
+for file in manifest.txt result.txt image-sha256.txt; do
+    test -s "$prior/$file"
+    printf "\n--- %s ---\n" "$file"
+    cat "$prior/$file"
+    cp "$prior/$file" "$report/build-$file"
+done
+printf "\nPersistent refs and working tree:\n"
+for check in "$ref" refs/heads/integrated/v4.5-b45i refs/heads/integrated/v4.5-s45c; do
+    printf "%s " "$check"
+    git -C "$repo" rev-parse "$check"
+done
+git -C "$src" rev-parse HEAD HEAD^{tree}
 grep -qx 'workflow_head=4e3089b859ebf5e4400df49f58e3c0cb56f69' "$prior/manifest.txt"
 grep -qx "candidate=$candidate" "$prior/manifest.txt"
 grep -qx "parent=$parent" "$prior/manifest.txt"
@@ -30,7 +44,7 @@ test "$(git -C "$src" rev-parse HEAD)" = "$candidate"
 test "$(git -C "$src" rev-parse HEAD^{tree})" = "$tree"
 test -z "$(git -C "$src" status --porcelain)"
 for item in baseline_verified=1 s45c_tree_verified=1 repair_files=2 config_unchanged=1 compile_exit=0 image_validation=passed pointer_warning_gate=passed logic_warning_gate=passed checkpoint_verified=1 last_phase=complete exit_code=0 "source_checkpoint=$ref"; do
-    grep -qx "$item" "$prior/result.txt"
+    grep -Fqx "$item" "$prior/result.txt"
 done
 for name in arch/arm64/boot/Image.gz arch/arm64/boot/Image.gz-dtb; do
     hash="$(awk -v f="$name" -v a="$out/$name" '$2==f || $2==a {print $1}' "$prior/image-sha256.txt")"
@@ -108,9 +122,10 @@ printf 'EXPERIMENTAL SM-T830 ONLY. Back up boot off-device and confirm recovery/
 zipfile="$dest/package/TabS4-Linux4.5-S45d-SM-T830-AK3.zip"
 (cd "$ak" && zip -qr "$zipfile" .)
 unzip -t "$zipfile" > "$report/zip-validation.txt"
-unzip -Z1 "$zipfile" | grep -qx anykernel.sh
-unzip -Z1 "$zipfile" | grep -qx Image.gz
-unzip -Z1 "$zipfile" | grep -qx candidate.kernel_dtb
+unzip -Z1 "$zipfile" > "$report/zip-entries.txt"
+for entry in anykernel.sh Image.gz candidate.kernel_dtb; do
+    grep -Fqx "$entry" "$report/zip-entries.txt"
+done
 (cd "$dest/package" && sha256sum "$(basename "$zipfile")") > "$report/package-sha256.txt"
 cp "$ak/kernel.sha256" "$report/"
 cp "$ak/BUILD-INFO.txt" "$report/"
