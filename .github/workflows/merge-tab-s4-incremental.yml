@@ -26,28 +26,19 @@ jobs:
           fetch-depth: 1
           sparse-checkout: migration/incremental
           persist-credentials: false
-      - name: Package D45b exact S45d kernel with original DTB input
+      - name: Audit original S45c migration dependencies
         shell: bash
         run: |
           set -euo pipefail
-          test "$GITHUB_REF" = refs/heads/experiment/incremental-upstream-4.7
           dest="$ARTIFACT_ROOT/incremental-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           mkdir -p "$dest/summary"
-          test "$(findmnt -n -o FSTYPE -T "$dest")" = tmpfs
-          bash -n migration/incremental/package-d45b-ak3.sh
-          bash migration/incremental/package-d45b-ak3.sh "$dest" 2>&1 | tee "$dest/summary/package.log"
-      - name: Upload direct flashable AK3 ZIP
-        uses: actions/upload-artifact@v7
-        with:
-          path: ${{ env.ARTIFACT_ROOT }}/incremental-${{ github.run_id }}-${{ github.run_attempt }}/package/TabS4-Linux4.5-D45b-OriginalDTB-SM-T830-AK3.zip
-          archive: false
-          if-no-files-found: error
-          retention-days: 30
-      - name: Publish package diagnostics
+          bash -n migration/incremental/audit-s45c-regression.sh
+          bash migration/incremental/audit-s45c-regression.sh "$dest/summary" 2>&1 | tee "$dest/summary/audit.log"
+      - name: Publish read-only source comparison
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: SM-T830-v45-D45b-AK3-diagnostics-${{ github.run_number }}-${{ github.run_attempt }}
+          name: SM-T830-v45-I45a-regression-audit-${{ github.run_number }}-${{ github.run_attempt }}
           path: ${{ env.ARTIFACT_ROOT }}/incremental-${{ github.run_id }}-${{ github.run_attempt }}/summary/
           if-no-files-found: error
           retention-days: 30
