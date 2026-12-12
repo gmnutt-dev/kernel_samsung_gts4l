@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# B45d: diagnose the verified R45cz checkpoint and test a single DMA repair.
+# B45e: reproduce B45d and test a hash-verified semantic repair.
 # No replay, memory tuning, persistent checkpoint change or flashable image.
 set -euo pipefail
 dest="$(realpath "$1")"
@@ -148,6 +148,17 @@ paths=(
   drivers/usb/gadget/configfs.c drivers/usb/gadget/udc/core.c
   include/linux/usb/gadget.h drivers/usb/dwc3/Makefile drivers/usb/dwc3/Kconfig
   drivers/usb/dwc3/dwc3-qcom.c drivers/usb/dwc3/dwc3-msm.c
+  include/linux/arm-smccc.h net/unix/scm.h drivers/base/dma-mapping.c
+  drivers/iommu/dma-mapping-fast.c net/core/skbuff.c include/linux/skbuff.h
+  drivers/acpi/acpi_apd.c include/linux/clk-provider.h
+  net/bluetooth/l2cap_core.c include/net/bluetooth/hci_core.h
+  arch/arm64/kernel/probes/decode-insn.c include/linux/module.h
+  mm/mremap.c mm/mmap.c include/linux/mm.h drivers/irqchip/irq-gic.c
+  drivers/mmc/host/sdhci.c drivers/mmc/core/mmc.c drivers/mmc/core/sd.c
+  include/linux/mmc/host.h drivers/net/phy/phy.c include/linux/phy.h
+  include/media/videobuf2-core.h include/media/videobuf2-v4l2.h
+  include/uapi/linux/videodev2.h drivers/media/platform/msm/vidc/msm_vidc_common.c
+  drivers/media/platform/msm/vidc/msm_vdec.c drivers/media/platform/msm/vidc/msm_venc.c
 )
 printf 'version\tpath\tblob\n' > "$evidence/index.tsv"
 for label in vendor upstream reconciled; do
@@ -201,6 +212,87 @@ test -z "$(git -C "$src" status --porcelain)"
 test "$(git -C "$src" rev-parse HEAD^)" = "$checkpoint"
 printf 'candidate=%s\ncandidate_tree=%s\ndma_const_sites=16\n' "$candidate" "$candidate_tree" >> "$report/manifest.txt"
 printf 'dma_const_repair=applied\n' >> "$report/result.txt"
+
+phase=semantic-repair
+python3 - "$src" <<'PY'
+import pathlib, re, sys, hashlib
+root = pathlib.Path(sys.argv[1])
+changes = {
+ 'fs/f2fs/f2fs.h': ('c3fb0498af89c348dbd6e4f1e0783d1597c1571f', [(191,211,'')]),
+ 'include/trace/events/f2fs.h': ('b2975657b7bbbf834280fccb5c4ef1b561e9d7df', [(1807,1844,'')]),
+ 'net/unix/af_unix.c': ('d3f05823cb83405f2400c4d1522dee6654fa802f', [(1570,1570,'static '),(1581,1581,'static '),(1612,1612,'static ')]),
+ 'drivers/tty/tty_io.c': ('577ff04f6dfd9119f08de3861dd61e0e52f33a17', [(266,266,'static ')]),
+ 'include/linux/interrupt.h': ('3aa59d758d5feb8db6d5a0756f8f4cb41a9d7b90', [(433,433,'BLOCK_IOPOLL_SOFTIRQ|IRQ_POLL_SOFTIRQ')]),
+ 'drivers/gpio/gpiolib.c': ('d4ec88cd5e08d2b04f38098832b2d045cda52584', [(374,374,'chip->dev|chip->parent'),(401,402,'chip->dev|chip->parent')]),
+ 'drivers/gpio/qpnp-pin.c': ('609889961d3f498d432d95cb01e647184629f856', [(n,n,'gpio_chip->dev|gpio_chip->parent') for n in (792,825,917,962,979,1002)]+[(1806,1806,'gpio_chip.dev|gpio_chip.parent')]),
+ 'drivers/gpio/gpio-msm-smp2p.c': ('36a375d65719340c6a7661a07423d6b339bfaf13', [(656,656,'gpio.dev|gpio.parent')]),
+ 'drivers/pinctrl/qcom/pinctrl-wcd.c': ('08d87f7452ebb367a7984c0967aee65c449904bc', [(363,363,'chip.dev|chip.parent')]),
+}
+def git_hash(b):
+    return hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest()
+helper = re.compile(rb'static inline bool wq_has_sleeper\(wait_queue_head_t \*wq\)\n\{.*?\n\}', re.S)
+a = helper.findall((root/'fs/f2fs/f2fs.h').read_bytes())
+b = helper.findall((root/'include/linux/wait.h').read_bytes())
+assert len(a)==len(b)==1 and a==b
+trace=(root/'include/trace/events/f2fs.h').read_bytes()
+assert trace.count(b'DECLARE_EVENT_CLASS(f2fs_sync_dirty_inodes,')==2
+assert b'TP_PROTO(struct super_block *sb, int type, s64 count)' in trace
+assert b'static inline s64 get_pages(' in (root/'fs/f2fs/f2fs.h').read_bytes()
+updates={}
+for name,(expected,edits) in changes.items():
+    p=root/name
+    raw=p.read_bytes()
+    assert git_hash(raw)==expected, name
+    lines=raw.decode().splitlines(keepends=True)
+    for lo,hi,operation in sorted(edits,reverse=True):
+        if not operation:
+            del lines[lo-1:hi]
+        elif operation=='static ':
+            assert lo==hi and lines[lo-1].startswith(operation), name
+            lines[lo-1]=lines[lo-1][len(operation):]
+        else:
+            src,dst=operation.split('|')
+            for k in range(lo-1,hi):
+                assert lines[k].count(src)==1, (name,k+1)
+                lines[k]=lines[k].replace(src,dst)
+    updates[p]=''.join(lines).encode()
+p=root/'include/linux/dma-mapping.h'
+raw=p.read_bytes()
+assert raw.count(b'const struct dma_map_ops *ops = get_dma_ops(dev);')==20
+old=b'void dma_common_free_remap(void *cpu_addr, size_t size, unsigned long vm_flags);'
+new=b'void dma_common_free_remap(void *cpu_addr, size_t size, unsigned long vm_flags,\n\t\t\t\tbool no_warn);'
+assert raw.count(old)==1
+updates[p]=raw.replace(old,new)
+expected_outputs = {
+ 'fs/f2fs/f2fs.h':'b40205c76d87a449c17dd2f6b972f35f3978181b',
+ 'include/trace/events/f2fs.h':'6db4e6183e328d91bb0212bf1549d32da3f9b18b',
+ 'net/unix/af_unix.c':'53704958459f36235713746b453c96682d383780',
+ 'drivers/tty/tty_io.c':'ba8e4db23d80a7d0377e7a49accbe5ed47e60577',
+ 'include/linux/interrupt.h':'802bed8b82c08149c3cc58cd26d294f323858eb5',
+ 'drivers/gpio/gpiolib.c':'b5a340ece4e90d9a4273a645c1b19aaf88a99cb6',
+ 'drivers/gpio/qpnp-pin.c':'36e2ac40bc3fd4daefa42cdb80513be100b53578',
+ 'drivers/gpio/gpio-msm-smp2p.c':'62ecfaeff4298bb851d5ebec511ed667f2481a38',
+ 'drivers/pinctrl/qcom/pinctrl-wcd.c':'4185acbfaac9cbaca16c9997227337826f49b5d4',
+ 'include/linux/dma-mapping.h':'eaa262128193233ab44ad2ab58bb004078cf3607',
+}
+assert len(updates)==len(expected_outputs)
+for p,data in updates.items():
+    assert git_hash(data)==expected_outputs[str(p.relative_to(root))], p
+for p,data in updates.items():
+    p.write_bytes(data)
+    print('B45e repaired',p.relative_to(root),git_hash(data))
+PY
+git -C "$src" diff --check
+test "$(git -C "$src" diff --name-only | wc -l)" -eq 10
+git -C "$src" diff --binary > "$report/B45e-semantic.patch"
+git -C "$src" add -u
+semantic_tree=$(git -C "$src" write-tree)
+semantic=$(printf 'B45e: reconcile F2FS, GPIO, DMA and vendor linkage interfaces\n' | git -C "$src" -c user.name='Kernel integration diagnostic' -c user.email='kernel-integration@localhost' commit-tree "$semantic_tree" -p "$candidate")
+git -C "$src" checkout --detach --force "$semantic"
+test -z "$(git -C "$src" status --porcelain)"
+test "$(git -C "$src" rev-parse HEAD^^)" = "$checkpoint"
+printf 'semantic_candidate=%s\nsemantic_tree=%s\n' "$semantic" "$semantic_tree" >> "$report/manifest.txt"
+printf 'semantic_repair_files=10\n' >> "$report/result.txt"
 
 phase=merged-config
 make -C "$src" O="$out" "$defconfig" 2>&1 | tee "$report/config.log"

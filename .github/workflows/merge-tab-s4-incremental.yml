@@ -26,7 +26,7 @@ jobs:
           fetch-depth: 1
           sparse-checkout: migration/incremental
           persist-credentials: false
-      - name: Build R45cz diagnostic candidate with DMA const repair
+      - name: Build R45cz diagnostic candidate with semantic repairs
         shell: bash
         run: |
           set -euo pipefail
@@ -41,7 +41,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: SM-T830-v45-B45d-build-${{ github.run_number }}-${{ github.run_attempt }}
+          name: SM-T830-v45-B45e-build-${{ github.run_number }}-${{ github.run_attempt }}
           path: ${{ env.ARTIFACT_ROOT }}/incremental-${{ github.run_id }}-${{ github.run_attempt }}/summary/
           if-no-files-found: warn
           compression-level: 6
