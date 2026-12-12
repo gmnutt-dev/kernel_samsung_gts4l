@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# B45f: reproduce B45d/e and test a second hash-verified semantic repair.
+# B45g: reproduce prior repairs and migrate vendor multimedia interfaces.
 # No replay, memory tuning, persistent checkpoint change or flashable image.
 set -euo pipefail
 dest="$(realpath "$1")"
@@ -357,6 +357,28 @@ test -z "$(git -C "$src" status --porcelain)"
 test "$(git -C "$src" rev-parse HEAD^^^)" = "$checkpoint"
 printf 'semantic_f_candidate=%s\nsemantic_f_tree=%s\n' "$semantic_f" "$semantic_f_tree" >> "$report/manifest.txt"
 printf 'semantic_f_repair_files=17\n' >> "$report/result.txt"
+
+phase=semantic-repair-b45g
+python3 "$GITHUB_WORKSPACE/migration/incremental/repair-b45g.py" "$src"
+git -C "$src" diff --check
+test "$(git -C "$src" diff --name-only | wc -l)" -eq 29
+git -C "$src" diff --binary > "$report/B45g-semantic.patch"
+git -C "$src" add -u
+semantic_g_tree=$(git -C "$src" write-tree)
+semantic_g=$(printf 'B45g: migrate camera, video, Bluetooth, ION and USB gadget interfaces\n' | git -C "$src" -c user.name='Kernel integration diagnostic' -c user.email='kernel-integration@localhost' commit-tree "$semantic_g_tree" -p "$semantic_f")
+git -C "$src" checkout --detach --force "$semantic_g"
+test -z "$(git -C "$src" status --porcelain)"
+test "$(git -C "$src" rev-parse HEAD^^^^)" = "$checkpoint"
+printf 'semantic_g_candidate=%s\nsemantic_g_tree=%s\n' "$semantic_g" "$semantic_g_tree" >> "$report/manifest.txt"
+printf 'semantic_g_repair_files=29\n' >> "$report/result.txt"
+# The preceding log named a different member than the displayed source line.
+# Capture actual candidate and macro definitions rather than guessing a repair.
+{
+    git -C "$src" rev-parse HEAD:drivers/net/wireguard/socket.c
+    git -C "$src" grep -n -E 'ipv6_dst_lookup(_flow)?' HEAD -- drivers/net/wireguard include/net/addrconf.h || true
+    git -C "$src" ls-tree -r --name-only HEAD -- drivers/usb/gadget | grep -E 'udc|core' || true
+} > "$report/wireguard-usb-context.txt"
+cat "$report/wireguard-usb-context.txt"
 
 phase=merged-config
 make -C "$src" O="$out" "$defconfig" 2>&1 | tee "$report/config.log"
