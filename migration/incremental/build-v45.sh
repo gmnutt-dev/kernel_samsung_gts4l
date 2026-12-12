@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# B45e: reproduce B45d and test a hash-verified semantic repair.
+# B45f: reproduce B45d/e and test a second hash-verified semantic repair.
 # No replay, memory tuning, persistent checkpoint change or flashable image.
 set -euo pipefail
 dest="$(realpath "$1")"
@@ -159,6 +159,25 @@ paths=(
   include/media/videobuf2-core.h include/media/videobuf2-v4l2.h
   include/uapi/linux/videodev2.h drivers/media/platform/msm/vidc/msm_vidc_common.c
   drivers/media/platform/msm/vidc/msm_vdec.c drivers/media/platform/msm/vidc/msm_venc.c
+  net/bluetooth/hci_conn.c drivers/usb/gadget/udc-core.c
+  drivers/media/media-entity.c drivers/media/media-device.c
+  drivers/media/v4l2-core/videobuf2-core.c drivers/media/v4l2-core/videobuf2-v4l2.c
+  drivers/media/v4l2-core/v4l2-dev.c include/media/v4l2-dev.h
+  drivers/media/platform/msm/camera_v2/camera/camera.c
+  drivers/media/platform/msm/camera_v2/ispif/msm_ispif.c
+  drivers/media/platform/msm/camera_v2/msm_buf_mgr/msm_generic_buf_mgr.c
+  drivers/media/platform/msm/camera_v2/msm_vb2/msm_vb2.c
+  drivers/media/platform/msm/camera_v2/isp/msm_isp.c
+  drivers/media/platform/msm/camera_v2/pproc/cpp/msm_cpp.c
+  drivers/media/platform/msm/camera_v2/sensor/actuator/msm_actuator.c
+  drivers/media/platform/msm/camera_v2/msm.c
+  drivers/media/platform/msm/camera_v2/sensor/csid/msm_csid.c
+  drivers/media/platform/msm/camera_v2/sensor/csiphy/msm_csiphy.c
+  drivers/media/platform/msm/camera_v2/sensor/eeprom/msm_eeprom.c
+  drivers/media/platform/msm/camera_v2/sensor/flash/msm_flash.c
+  drivers/media/platform/msm/camera_v2/sensor/external/msm_companion3.c
+  drivers/media/platform/msm/camera_v2/sensor/ir_cut/msm_ir_cut.c
+  drivers/media/platform/msm/vidc/msm_vidc_common.h drivers/media/platform/msm/vidc/msm_vidc_debug.c
 )
 printf 'version\tpath\tblob\n' > "$evidence/index.tsv"
 for label in vendor upstream reconciled; do
@@ -293,6 +312,51 @@ test -z "$(git -C "$src" status --porcelain)"
 test "$(git -C "$src" rev-parse HEAD^^)" = "$checkpoint"
 printf 'semantic_candidate=%s\nsemantic_tree=%s\n' "$semantic" "$semantic_tree" >> "$report/manifest.txt"
 printf 'semantic_repair_files=10\n' >> "$report/result.txt"
+
+phase=semantic-repair-b45f
+python3 - "$src" "$evidence" <<'PY'
+import pathlib, hashlib, sys
+root = pathlib.Path(sys.argv[1])
+evidence = pathlib.Path(sys.argv[2])
+plan = [["net/core/skbuff.c","6f9a8887c40e294ac6025d1d2f7e9dbc95d4f179","8499c6f2d14d965380aa3f34103249a74130089a",[[3472,3489,""]]],["arch/arm64/kernel/probes/decode-insn.c","050e0ba0b94846ce89edd445694cb7edf7d1995d","a70dda761eb1ca5106d419c5a82b4a56edf34767",[[156,156,"\t\t\tscan_end = (kprobe_opcode_t *)mod->init_layout.base;\n"],[159,159,"\t\t\tscan_end = (kprobe_opcode_t *)mod->core_layout.base;\n"]]],["mm/mremap.c","91bb58e73ed54ffb84041cffd06763308f8580d2","17c01469c2c538d40d4df67e2db29ea0983d7ac9",[[479,479,"\t\t!may_expand_vm(mm, vma->vm_flags, old_len >> PAGE_SHIFT)) {\n"]]],["drivers/firmware/psci.c","2d53796f936f96a54a164467ba80784a306fd8b2","a050f841b948d58b65a88ced38f17e04e2e21e46",[[130,149,""]]],["net/sched/sch_api.c","7aba0a7c23f1916a08e86c6036762db847746389","e5668224fc8fac9e6890c42c528b4e8807a876fc",[[1896,1896,""]]],["include/net/inet_frag.h","2ccd1b3548766d363c4ab797dd1aa7de2b4b151c","6260ec1461420d68945317d2ed1cf733d1967635",[[97,96,"\tvoid\t\t\t(*skb_free)(struct sk_buff *);\n"]]],["drivers/irqchip/irq-gic.c","008e7012e69583e4bc88c8e2207e8b46c16d480a","ba41df5a849e45e2a548019d09e6465bfc98b21a",[[252,252,"\tfor (i = 0; i < ARRAY_SIZE(gic_data); i++)\n"],[313,313,"\tfor (i = 0; i < ARRAY_SIZE(gic_data); i++)\n"]]],["include/linux/mmc/host.h","c04539193b7f9618638130f4de89ff164cade1ea","73d47deb4bf6f97057dcb2e0628bdd1f0466fecc",[[421,420,"#define MMC_CAP_RUNTIME_RESUME\t(1 << 20)\t/* Resume at runtime_resume. */\n"]]],["drivers/mmc/host/sdhci.c","1044db91a011e08e99d9df00bfa802e52fbcbd5e","db4d69952c9d944ee54c5aa475fc70078d20a6ba",[[1562,1567,""]]],["drivers/net/phy/phy.c","73a908155ea8cb27bc38a8591f9f132e81a670e9","30b8bfc55c655a61180b271c583ef2b8f0414a24",[[939,939,"\t\t\tdev_err(&phydev->mdio.dev, \"no link in PHY_RUNNING\\n\");\n"]]],["fs/erofs/inode.c","acb97bedee524b7dfd324d338cab4534399d93cf","f4d53431251557b04ea7d66b8ff76c4124431442",[[366,367,"\t.get_link = page_get_link,\n"],[375,375,"\t.get_link = simple_get_link,\n"]]],["sound/soc/msm/msm-cpe-lsm.c","7ea15a95ca776741f35dd2d5b59b9dace6e1439c","349cedd1e783265c82189a04f4e03360b214ccd0",[[3229,3229,""],[3240,3241,"\tlist_for_each_entry(rtd, &card->rtd_list, list) {\n"]]],["kernel/events/core.c","9b3c6381ad1f862941e41b93d1d99395300a7992","dfd3af3c87db4eebdab373188477b7bec936c593",[[1711,1732,""],[3624,3624,"\t\tif (!is_kernel_event(event) && perf_paranoid_cpu() &&\n"]]],["fs/devpts/inode.c","182a0f3a40f5d05118c132c0529e9bc28693b19d","81843fec87a7aab4e1880970249d90c141cd2ea3",[[514,533,""]]],["drivers/tty/pty.c","c1ad36673aca78eb67126f5dd3d6cd0ba5efb778","d49e48019634fec3e79b25c89780e9222fe92dd3",[[777,788,""]]],["drivers/acpi/acpi_apd.c","d507cf6deda050fde79d3b6237fdbf410407d5d3","9a8b9f50e47bbaeda993d61e99155553de91e578",[[60,60,"#ifdef CONFIG_COMMON_CLK\n\tstruct clk *clk = ERR_PTR(-ENODEV);\n"],[70,70,"#else\n\tif (dev_desc->fixed_clk_rate)\n\t\treturn -ENODEV;\n#endif\n\n"]]]]
+def blob(data):
+    return hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()
+updates = {}
+for name, before, after, edits in plan:
+    p = root/name
+    data = p.read_bytes()
+    if blob(data) != before:
+        raise SystemExit('B45f unexpected input blob: '+name)
+    lines = data.decode().splitlines(keepends=True)
+    for lo, hi, replacement in sorted(edits, reverse=True):
+        lines[lo-1:hi] = [replacement] if replacement else []
+    data = ''.join(lines).encode()
+    if blob(data) != after:
+        raise SystemExit('B45f unexpected output blob: '+name)
+    updates[p] = data
+name = 'drivers/usb/dwc3/dwc3-qcom.c'
+p = root/name
+data = (evidence/'vendor'/name).read_bytes()
+assert not p.exists() and blob(data) == '088026048f49f827a8bf5d87d15705140cedf22c'
+updates[p] = data
+assert len(updates) == 17
+for p,data in updates.items():
+    p.write_bytes(data)
+    print('B45f repaired', p.relative_to(root), blob(data))
+PY
+git -C "$src" add -N -- drivers/usb/dwc3/dwc3-qcom.c
+git -C "$src" diff --check
+test "$(git -C "$src" diff --name-only | wc -l)" -eq 17
+git -C "$src" diff --binary > "$report/B45f-semantic.patch"
+git -C "$src" add -u
+git -C "$src" add -- drivers/usb/dwc3/dwc3-qcom.c
+semantic_f_tree=$(git -C "$src" write-tree)
+semantic_f=$(printf 'B45f: reconcile core APIs and restore vendor USB source\n' | git -C "$src" -c user.name='Kernel integration diagnostic' -c user.email='kernel-integration@localhost' commit-tree "$semantic_f_tree" -p "$semantic")
+git -C "$src" checkout --detach --force "$semantic_f"
+test -z "$(git -C "$src" status --porcelain)"
+test "$(git -C "$src" rev-parse HEAD^^^)" = "$checkpoint"
+printf 'semantic_f_candidate=%s\nsemantic_f_tree=%s\n' "$semantic_f" "$semantic_f_tree" >> "$report/manifest.txt"
+printf 'semantic_f_repair_files=17\n' >> "$report/result.txt"
 
 phase=merged-config
 make -C "$src" O="$out" "$defconfig" 2>&1 | tee "$report/config.log"
