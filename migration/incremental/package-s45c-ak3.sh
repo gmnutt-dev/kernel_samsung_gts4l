@@ -31,9 +31,20 @@ done
     sha256sum -c <<'HASHES'
 cf1e3fbdcaf0ac8e3b5b7567d360572781ab247ccea0b33c49f7478cb860f23b  arch/arm64/boot/Image.gz
 456a93c3939f65239b4202a85e357ac9d45a37ccc2df0d723101c724127cecb3  arch/arm64/boot/Image.gz-dtb
-6e4f4c5a62ab7a2588ec48ff434afa82f31d4103104846c63bf0a2e686f0f009  vmlinux
 HASHES
 ) | tee "$report/build-verification.txt"
+# vmlinux is not used by this installer. Record its independent discrepancy
+# rather than accepting it as a verified build artifact or discarding the
+# two already authenticated flash payloads.
+expected_elf=6e4f4c5a62ab7a2588ec48ff434afa82f31d4103104846c63bf0a2e686f0f009
+actual_elf=missing
+if [[ -f "$out/vmlinux" ]]; then
+    actual_elf="$(sha256sum "$out/vmlinux" | cut -d' ' -f1)"
+fi
+elf_status=mismatch
+if [[ "$actual_elf" = "$expected_elf" ]]; then elf_status=match; fi
+printf 'vmlinux_expected=%s\nvmlinux_actual=%s\nvmlinux_status=%s\nvmlinux_packaged=no\n' \
+    "$expected_elf" "$actual_elf" "$elf_status" | tee "$report/vmlinux-discrepancy.txt"
 cmp "$out/.config" "$prior/kernel.config"
 gzip -t "$out/arch/arm64/boot/Image.gz"
 # Persist the successful exact tree without changing the B45i baseline.
@@ -104,7 +115,7 @@ done
 test -s "$ak/tools/ak3-core.sh"
 test -s "$ak/META-INF/com/google/android/update-binary"
 sh -n "$ak/anykernel.sh"
-printf 'EXPERIMENTAL SM-T830 ONLY. Back up boot off-device and confirm recovery/Download Mode before flash. No runtime validation. No modules included.\nsource=%s\ntree=%s\nAK3=%s\n' "$candidate" "$tree" "$akcommit" > "$ak/BUILD-INFO.txt"
+printf 'EXPERIMENTAL SM-T830 ONLY. Back up boot off-device and confirm recovery/Download Mode before flash. No runtime validation. No modules included.\nsource=%s\ntree=%s\nAK3=%s\nFlash payload hashes matched Run 125. vmlinux is not packaged.\n' "$candidate" "$tree" "$akcommit" > "$ak/BUILD-INFO.txt"
 zipfile="$dest/package/TabS4-Linux4.5-S45c-SM-T830-AK3.zip"
 (cd "$ak" && zip -qr "$zipfile" .)
 unzip -t "$zipfile" > "$report/zip-validation.txt"

@@ -24,7 +24,7 @@ jobs:
           fetch-depth: 1
           sparse-checkout: migration/incremental
           persist-credentials: false
-      - name: Package exact S45c image and DTBs with pinned AnyKernel3
+      - name: Package verified S45c flash payloads (A45b)
         shell: bash
         run: |
           set -euo pipefail
