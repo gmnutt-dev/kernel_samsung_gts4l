@@ -24,7 +24,7 @@ jobs:
           fetch-depth: 1
           sparse-checkout: migration/incremental
           persist-credentials: false
-      - name: Package verified S45c flash payloads (A45b)
+      - name: Package D45a kernel-only diagnostic with original DTBs retained
         shell: bash
         run: |
           set -euo pipefail
@@ -32,12 +32,12 @@ jobs:
           dest="$ARTIFACT_ROOT/incremental-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           mkdir -p "$dest/summary"
           test "$(findmnt -n -o FSTYPE -T "$dest")" = tmpfs
-          bash -n migration/incremental/package-s45c-ak3.sh
-          bash migration/incremental/package-s45c-ak3.sh "$dest" 2>&1 | tee "$dest/summary/package.log"
+          bash -n migration/incremental/package-d45a-ak3.sh
+          bash migration/incremental/package-d45a-ak3.sh "$dest" 2>&1 | tee "$dest/summary/package.log"
       - name: Upload direct flashable AK3 ZIP
         uses: actions/upload-artifact@v7
         with:
-          path: ${{ env.ARTIFACT_ROOT }}/incremental-${{ github.run_id }}-${{ github.run_attempt }}/package/TabS4-Linux4.5-S45c-SM-T830-AK3.zip
+          path: ${{ env.ARTIFACT_ROOT }}/incremental-${{ github.run_id }}-${{ github.run_attempt }}/package/TabS4-Linux4.5-D45a-OriginalDTB-SM-T830-AK3.zip
           archive: false
           if-no-files-found: error
           retention-days: 30
@@ -45,7 +45,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: SM-T830-v45-S45c-AK3-diagnostics-${{ github.run_number }}-${{ github.run_attempt }}
+          name: SM-T830-v45-D45a-AK3-diagnostics-${{ github.run_number }}-${{ github.run_attempt }}
           path: ${{ env.ARTIFACT_ROOT }}/incremental-${{ github.run_id }}-${{ github.run_attempt }}/summary/
           if-no-files-found: error
           retention-days: 30
