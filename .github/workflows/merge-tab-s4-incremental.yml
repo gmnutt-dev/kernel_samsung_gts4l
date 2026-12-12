@@ -24,28 +24,62 @@ jobs:
           fetch-depth: 1
           sparse-checkout: migration/incremental
           persist-credentials: false
-      - name: Package D45a kernel-only diagnostic with original DTBs retained
+      - name: Audit exact S45c kernel storage and scheduler sources
         shell: bash
         run: |
           set -euo pipefail
           test "$GITHUB_REF" = refs/heads/experiment/incremental-upstream-4.7
-          dest="$ARTIFACT_ROOT/incremental-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          mkdir -p "$dest/summary"
+          dest="$ARTIFACT_ROOT/incremental-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/summary"
+          mkdir -p "$dest"
           test "$(findmnt -n -o FSTYPE -T "$dest")" = tmpfs
-          bash -n migration/incremental/package-d45a-ak3.sh
-          bash migration/incremental/package-d45a-ak3.sh "$dest" 2>&1 | tee "$dest/summary/package.log"
-      - name: Upload direct flashable AK3 ZIP
-        uses: actions/upload-artifact@v7
-        with:
-          path: ${{ env.ARTIFACT_ROOT }}/incremental-${{ github.run_id }}-${{ github.run_attempt }}/package/TabS4-Linux4.5-D45a-OriginalDTB-SM-T830-AK3.zip
-          archive: false
-          if-no-files-found: error
-          retention-days: 30
-      - name: Publish package diagnostics
+          ram="$(dirname "$ARTIFACT_ROOT")/incremental-cache"
+          repo="$HOME/.cache/kernel_samsung_gts4l/incremental-upstream/reconciled-releases.git"
+          candidate=b9a4ae8ac6786353c41c9dc7a94e6e881274eb9b
+          tree=b7ac6c9d2a80a0d9059176285bef3efb0934ded2
+          baseline=a406e24bc2db97c56c20b01b05a94916175f70f4
+          exec 9>"$ram/merge.lock"
+          flock 9
+          # Read-only. D45a may have failed before persisting the S45c ref.
+          if git -C "$repo" cat-file -e "$candidate^{commit}" 2>/dev/null; then
+            source="$repo"
+          else
+            source="$ram/stability-v45/src"
+          fi
+          test "$(git -C "$source" rev-parse "$candidate^{commit}")" = "$candidate"
+          test "$(git -C "$source" rev-parse "$candidate^{tree}")" = "$tree"
+          test "$(git -C "$source" rev-parse "$candidate^")" = "$baseline"
+          test "$(git -C "$repo" rev-parse refs/heads/integrated/v4.5-b45i)" = "$baseline"
+          git -C "$source" fsck --connectivity-only --no-dangling "$candidate"
+          printf 'candidate=%s\ntree=%s\nbaseline=%s\nsource_verified=1\n' "$candidate" "$tree" "$baseline" | tee "$dest/manifest.txt"
+          paths=(security/pfe/pfk.c security/pfe/pfk_ext4.c security/pfe/pfk_ecryptfs.c drivers/crypto/msm/ice.c drivers/scsi/scsi_lib.c drivers/scsi/scsi_scan.c drivers/scsi/ufs/ufs-qcom-ice.c block/bio.c block/blk-map.c include/linux/bio.h include/linux/blk_types.h include/linux/blkdev.h include/linux/mm.h include/linux/mm_types.h include/linux/page-flags.h include/linux/poison.h mm/util.c mm/page_alloc.c mm/slub.c fs/direct-io.c kernel/sched/psi.c kernel/sched/core.c kernel/kthread.c kernel/workqueue.c kernel/fork.c kernel/exit.c include/linux/sched.h)
+          for path in "${paths[@]}"; do
+            if git -C "$source" cat-file -e "$candidate:$path" 2>/dev/null; then
+              mkdir -p "$dest/source/$(dirname "$path")"
+              git -C "$source" show "$candidate:$path" > "$dest/source/$path"
+              printf '%s\t%s\n' "$path" "$(git -C "$source" rev-parse "$candidate:$path")" >> "$dest/source-index.tsv"
+            else
+              printf 'missing\t%s\n' "$path" >> "$dest/source-index.tsv"
+            fi
+          done
+          for path in security/pfe/pfk.c drivers/crypto/msm/ice.c mm/util.c kernel/sched/psi.c kernel/kthread.c kernel/workqueue.c kernel/fork.c; do
+            test -s "$dest/source/$path"
+          done
+          git -C "$source" diff "$baseline" "$candidate" -- "${paths[@]}" > "$dest/B45i-to-S45c.patch"
+          cat "$dest/source-index.tsv"
+          {
+            for entry in 'security/pfe/pfk.c:pfk_bio_get_inode' 'drivers/crypto/msm/ice.c:pfk_load_key_start|pfk_load_key_end' 'mm/util.c:struct address_space \*page_mapping' 'include/linux/bio.h:define bio_page|bio_has_data' 'include/linux/mm_types.h:struct page \{' 'include/linux/blkdev.h:blk_rq_is_passthrough' 'kernel/sched/psi.c:wq_worker_last_func' 'kernel/kthread.c:to_kthread\(|void \*kthread_data' 'kernel/workqueue.c:work_func_t wq_worker_last_func' 'kernel/fork.c:static void complete_vfork_done' 'fs/direct-io.c:dio_bio_get_inode'; do
+              path="${entry%%:*}"
+              pattern="${entry#*:}"
+              printf '\n--- %s ---\n' "$path"
+              grep -n -B 5 -A 24 -m 2 -E "$pattern" "$dest/source/$path" || true
+            done
+          } | tee "$dest/targeted-source.txt"
+          printf 'audit_complete=1\nsource_modified=0\n' | tee "$dest/result.txt"
+      - name: Publish S45d read-only source audit
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: SM-T830-v45-D45a-AK3-diagnostics-${{ github.run_number }}-${{ github.run_attempt }}
+          name: SM-T830-v45-S45d-source-audit-${{ github.run_number }}-${{ github.run_attempt }}
           path: ${{ env.ARTIFACT_ROOT }}/incremental-${{ github.run_id }}-${{ github.run_attempt }}/summary/
           if-no-files-found: error
           retention-days: 30
