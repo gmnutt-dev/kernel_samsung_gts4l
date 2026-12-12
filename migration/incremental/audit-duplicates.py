@@ -53,7 +53,7 @@ def audit_source(p,b):
         offsets=[0]+[m.end() for m in re.finditer(b'\n',code)]
         for m in FUN.finditer(code):
             name=m[1]
-            if name.isupper():continue
+            if name.isupper() or name in (b'__attribute__',b'__printf',b'__scanf',b'__aligned',b'__section'):continue
             line=bisect.bisect_right(offsets,m.start())
             depth=1;end=m.end()
             for brace in re.compile(rb'[{}]').finditer(code,end):
