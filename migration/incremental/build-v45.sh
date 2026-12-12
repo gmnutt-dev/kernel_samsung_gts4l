@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# B45g: reproduce prior repairs and migrate vendor multimedia interfaces.
+# B45h: reproduce prior repairs and use native backported WireGuard IPv6 lookup.
 # No replay, memory tuning, persistent checkpoint change or flashable image.
 set -euo pipefail
 dest="$(realpath "$1")"
@@ -379,6 +379,37 @@ printf 'semantic_g_repair_files=29\n' >> "$report/result.txt"
     git -C "$src" ls-tree -r --name-only HEAD -- drivers/usb/gadget | grep -E 'udc|core' || true
 } > "$report/wireguard-usb-context.txt"
 cat "$report/wireguard-usb-context.txt"
+
+phase=semantic-repair-b45h
+python3 - "$src" <<'PY'
+import pathlib, hashlib, sys
+root = pathlib.Path(sys.argv[1])
+p = root/'drivers/net/wireguard/socket.c'
+def blob(data):
+    return hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()
+raw = p.read_bytes()
+assert blob(raw) == '0414d7a6ce74141cd2ca365bfd1da727691e27ec'
+assert b'struct dst_entry *(*ipv6_dst_lookup_flow)(struct net *net,' in (root/'include/net/addrconf.h').read_bytes()
+assert b'#define ipv6_dst_lookup_flow(a, b, c, d) ipv6_dst_lookup(a, b, &dst, c)' in (root/'drivers/net/wireguard/compat/compat.h').read_bytes()
+old = b'\t\tdst = ipv6_stub->ipv6_dst_lookup_flow(sock_net(sock), sock, &fl,'
+new = b'\t\t/* This vendor tree already has the backported native flow lookup. */\n\t\tdst = (ipv6_stub->ipv6_dst_lookup_flow)(sock_net(sock), sock, &fl,'
+assert raw.count(old) == 1
+fixed = raw.replace(old, new)
+assert blob(fixed) == '1e639280e43930b8bd9101e72aeef1be26a530bd'
+p.write_bytes(fixed)
+print('B45h repaired WireGuard native IPv6 flow lookup:', blob(fixed))
+PY
+git -C "$src" diff --check
+test "$(git -C "$src" diff --name-only)" = drivers/net/wireguard/socket.c
+git -C "$src" diff --binary > "$report/B45h-semantic.patch"
+git -C "$src" add -- drivers/net/wireguard/socket.c
+semantic_h_tree=$(git -C "$src" write-tree)
+semantic_h=$(printf 'B45h: use native backported IPv6 flow lookup in WireGuard\n' | git -C "$src" -c user.name='Kernel integration diagnostic' -c user.email='kernel-integration@localhost' commit-tree "$semantic_h_tree" -p "$semantic_g")
+git -C "$src" checkout --detach --force "$semantic_h"
+test -z "$(git -C "$src" status --porcelain)"
+test "$(git -C "$src" rev-parse HEAD^^^^^)" = "$checkpoint"
+printf 'semantic_h_candidate=%s\nsemantic_h_tree=%s\n' "$semantic_h" "$semantic_h_tree" >> "$report/manifest.txt"
+printf 'semantic_h_repair_files=1\n' >> "$report/result.txt"
 
 phase=merged-config
 make -C "$src" O="$out" "$defconfig" 2>&1 | tee "$report/config.log"
