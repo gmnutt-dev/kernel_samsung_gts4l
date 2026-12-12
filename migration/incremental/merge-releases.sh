@@ -85,7 +85,7 @@ for i in "${!tags[@]}"; do
 done
 cd "$work"
 {
-    printf 'samsung_base=%s\nworkflow_head=%s\nmode=R45bs-duplicate-reconciliation\n' "$base" "$GITHUB_SHA"
+    printf 'samsung_base=%s\nworkflow_head=%s\nmode=R45bt-duplicate-reconciliation\n' "$base" "$GITHUB_SHA"
     for i in "${!tags[@]}"; do printf '%s=%s\n' "${tags[$i]}" "${revs[$i]}"; done
 } > "$publish/manifest.txt"
 # R45a: replay the exact cumulative v4.5 merge and stage only proven
@@ -178,6 +178,7 @@ python3 "$GITHUB_WORKSPACE/migration/incremental/resolve-v45-R45bp.py" "$stage" 
 python3 "$GITHUB_WORKSPACE/migration/incremental/resolve-v45-R45bq.py" "$stage" "$report" "${revs[0]}" "$base" "${revs[1]}"
 python3 "$GITHUB_WORKSPACE/migration/incremental/resolve-v45-R45br.py" "$stage" "$report" "${revs[0]}" "$base" "${revs[1]}"
 python3 "$GITHUB_WORKSPACE/migration/incremental/resolve-v45-R45bs.py" "$stage" "$report" "${revs[0]}" "$base" "${revs[1]}"
+python3 "$GITHUB_WORKSPACE/migration/incremental/resolve-v45-R45bt.py" "$stage" "$report" "${revs[0]}" "$base" "${revs[1]}"
 python3 "$GITHUB_WORKSPACE/migration/incremental/audit-duplicates.py" "$report" "$base"
 git diff --name-only --diff-filter=U > "$report/conflicts-remaining.txt"
 git ls-files -u > "$report/unmerged-index.txt"
@@ -188,5 +189,5 @@ git status --porcelain=v1 > "$stage/status.txt"
 printf 'remaining=%s\nfull_diagnostics=%s\n' "$(wc -l < "$report/conflicts-remaining.txt")" "$stage" >> "$report/result.txt"
 # Preserve the staged resolution and unresolved merge on the runner. No
 # compilation or push until the remaining conflicts have been reviewed.
-echo "R45bs staged and partial resolutions retained in $work"
+echo "R45bt staged and partial resolutions retained in $work"
 cat "$report/result.txt"
