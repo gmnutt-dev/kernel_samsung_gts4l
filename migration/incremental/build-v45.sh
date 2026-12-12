@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# B45c: diagnose the verified R45cz checkpoint and test a single DMA repair.
+# B45d: diagnose the verified R45cz checkpoint and test a single DMA repair.
 # No replay, memory tuning, persistent checkpoint change or flashable image.
 set -euo pipefail
 dest="$(realpath "$1")"
@@ -164,7 +164,7 @@ for label in vendor upstream reconciled; do
 done
 pattern='get_dma_ops\(|pts_sb_from_inode|devpts_add_ref|orphans_remove|perf_wq|EVENT_OWNER_KERNEL|unix_detach_fds|unix_destruct_scm|unix_attach_fds|follow_link|put_link|wq_has_sleeper|f2fs_sync_dirty_inodes|BLOCK_IOPOLL_SOFTIRQ|__invoke_psci_fn_|skb_free|media_entity_init|MEDIA_ENT_T_V4L2_SUBDEV|ipv6_dst_lookup|tty_paranoia_check|dma_alloc_nonconsistent|dma_mmap_nonconsistent|usb_udc_attach_driver|dwc3-qcom'
 for label in vendor upstream reconciled; do
-    printf '\n=== B45c SOURCE EVIDENCE %s ===\n' "$label"
+    printf '\n=== B45d SOURCE EVIDENCE %s ===\n' "$label"
     if [[ -d "$evidence/$label" ]]; then
         grep -rnE -C 2 "$pattern" "$evidence/$label" || test "$?" -eq 1
     fi
@@ -180,68 +180,7 @@ arch = (root / 'arch/arm64/include/asm/dma-mapping.h').read_text()
 if not re.search(r'\bconst\s+struct\s+dma_map_ops\s*\*\s*get_dma_ops\s*\(', arch):
     raise SystemExit('ARM64 get_dma_ops const contract not found')
 old = p.read_bytes()
-pattern = rb'(?m)^([ \t]*)struct dma_map_ops \*ops = get_dma_ops\(dev\);([ \t]*) "$src" O="$out" "$defconfig" 2>&1 | tee "$report/config.log"
-configure_gcc "$out" merged
-cp "$out/.config" "$report/kernel.config"
-make -s -C "$src" O="$out" kernelrelease > "$report/kernelrelease.txt" 2> "$report/kernelrelease.stderr"
-python3 "$src/scripts/diffconfig" "$report/vendor-generated.config" "$report/kernel.config" > "$report/config-diff.txt"
-python3 - "$report" <<'PY'
-import pathlib, re, sys
-p = pathlib.Path(sys.argv[1])
-def read(path):
-    result = {}
-    for line in path.read_text().splitlines():
-        m = re.fullmatch(r'(CONFIG_[A-Za-z0-9_]+)=(.*)', line)
-        if m:
-            result[m[1]] = m[2]
-        else:
-            m = re.fullmatch(r'# (CONFIG_[A-Za-z0-9_]+) is not set', line)
-            if m:
-                result[m[1]] = 'n'
-    return result
-old, new = map(read, (p/'vendor-generated.config', p/'kernel.config'))
-critical = '''ARM64 ARCH_MSM8998 SEC_GTS4LWIFI_PROJECT MACH_GTS4LWIFI_XX COMPAT ANDROID_BINDER_IPC ANDROID_BINDERFS IKCONFIG IKCONFIG_PROC SWAP ZRAM PSI CGROUPS MEMCG MEMCG_SWAP CGROUP_BPF SCHEDTUNE QCOM_KGSL ARM_SMMU MSM_SMEM MSM_SMP2P SCSI_UFSHCD SCSI_UFS_QCOM MMC_SDHCI_MSM CFG80211 WLAN USB_DWC3 USB_DWC3_QCOM EXT4_FS F2FS_FS EXFAT_FS BUILD_ARM64_APPENDED_DTB_IMAGE IMG_GZ_DTB RANDOMIZE_BASE RELOCATABLE MODULES MODVERSIONS ZSWAP DIRECT_RECLAIM_FILE_PAGES_ONLY LTO LTO_CLANG LTO_NONE THINLTO'''.split()
-changes = []
-rows = ['symbol\tvendor\tmerged\tstatus']
-for name in critical:
-    k = 'CONFIG_' + name
-    a, b = old.get(k, 'absent'), new.get(k, 'absent')
-    status = 'unchanged' if a == b else 'changed'
-    if a != b:
-        changes.append(k)
-    rows.append(f'{k}\t{a}\t{b}\t{status}')
-(p/'critical-config.tsv').write_text('\n'.join(rows)+'\n')
-(p/'critical-config-changes.txt').write_text('\n'.join(changes)+('\n' if changes else ''))
-with (p/'result.txt').open('a') as f:
-    f.write(f'critical_config_changes={len(changes)}\n')
-PY
-# Continue even if configuration drift is detected, to collect compiler
-# diagnostics. Such a result cannot pass the integration gate.
-phase=compile
-rc=0
-make -C "$src" O="$out" -k -j"$jobs" Image.gz-dtb 2>&1 | tee "$report/compile.log" || rc=$?
-printf 'compile_exit=%s\n' "$rc" >> "$report/result.txt"
-cp "$out/.config" "$report/kernel.config"
-if (( rc != 0 )); then exit "$rc"; fi
-phase=output-validation
-test -s "$out/arch/arm64/boot/Image.gz"
-test -s "$out/arch/arm64/boot/Image.gz-dtb"
-gzip -t "$out/arch/arm64/boot/Image.gz"
-test "$(stat -c %s "$out/arch/arm64/boot/Image.gz-dtb")" -gt "$(stat -c %s "$out/arch/arm64/boot/Image.gz")"
-cmp -n "$(stat -c %s "$out/arch/arm64/boot/Image.gz")" "$out/arch/arm64/boot/Image.gz" "$out/arch/arm64/boot/Image.gz-dtb"
-test -s "$out/vmlinux"
-"$TOOLCHAIN/bin/aarch64-linux-gnu-readelf" -h "$out/vmlinux" > "$report/vmlinux-header.txt"
-grep -q 'AArch64' "$report/vmlinux-header.txt"
-test -z "$(git -C "$src" status --porcelain --untracked-files=no)"
-# Record hashes, but leave the binaries on the runner. This phase is not
-# intended to produce flashable packages or to authorize a device test.
-sha256sum "$out/arch/arm64/boot/Image.gz" "$out/arch/arm64/boot/Image.gz-dtb" "$out/vmlinux" > "$report/image-sha256.txt"
-printf 'image_validation=passed\n' >> "$report/result.txt"
-phase=config-gate
-test ! -s "$report/critical-config-changes.txt"
-printf 'integration_build_gate=passed\n' >> "$report/result.txt"
-phase=complete
-
+pattern = rb'(?m)^([ \t]*)struct dma_map_ops \*ops = get_dma_ops\(dev\);([ \t]*)$'
 matches = list(re.finditer(pattern, old))
 lines = [old.count(b'\n', 0, m.start()) + 1 for m in matches]
 expected = [130,149,165,183,195,209,221,233,273,285,328,345,363,385,447,460]
@@ -249,14 +188,14 @@ if lines != expected:
     raise SystemExit('Unexpected DMA declaration sites: ' + str(lines))
 new = re.sub(pattern, rb'\1const struct dma_map_ops *ops = get_dma_ops(dev);\2', old)
 p.write_bytes(new)
-print('B45c: corrected 16 DMA const declaration sites:', lines)
+print('B45d: corrected 16 DMA const declaration sites:', lines)
 PY
 git -C "$src" diff --check
 test "$(git -C "$src" diff --name-only)" = include/linux/dma-mapping.h
-git -C "$src" diff --binary > "$report/B45c-dma-const.patch"
+git -C "$src" diff --binary > "$report/B45d-dma-const.patch"
 git -C "$src" add -- include/linux/dma-mapping.h
 candidate_tree=$(git -C "$src" write-tree)
-candidate=$(printf 'B45c: preserve ARM64 DMA operations const qualification\n' | git -C "$src" -c user.name='Kernel integration diagnostic' -c user.email='kernel-integration@localhost' commit-tree "$candidate_tree" -p "$checkpoint")
+candidate=$(printf 'B45d: preserve ARM64 DMA operations const qualification\n' | git -C "$src" -c user.name='Kernel integration diagnostic' -c user.email='kernel-integration@localhost' commit-tree "$candidate_tree" -p "$checkpoint")
 git -C "$src" checkout --detach --force "$candidate"
 test -z "$(git -C "$src" status --porcelain)"
 test "$(git -C "$src" rev-parse HEAD^)" = "$checkpoint"
