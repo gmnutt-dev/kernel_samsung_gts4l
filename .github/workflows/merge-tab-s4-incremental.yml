@@ -15,7 +15,7 @@ concurrency:
 jobs:
   release-merge:
     runs-on: [self-hosted, linux, x64, kernel-build, arm64, tab-s4]
-    timeout-minutes: 120
+    timeout-minutes: 30
     env:
       TOOLCHAIN: /opt/toolchains/gcc-linaro-6.5.0-2018.12-x86_64_aarch64-linux-gnu
       ARTIFACT_ROOT: /build/ramdisk/kernel_samsung_gts4l/artifacts
@@ -26,7 +26,7 @@ jobs:
           fetch-depth: 1
           sparse-checkout: migration/incremental
           persist-credentials: false
-      - name: Build S45d PFK and PSI crash repairs
+      - name: Package verified S45d flash payloads
         shell: bash
         run: |
           set -euo pipefail
@@ -34,15 +34,20 @@ jobs:
           dest="$ARTIFACT_ROOT/incremental-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           mkdir -p "$dest/summary"
           test "$(findmnt -n -o FSTYPE -T "$dest")" = tmpfs
-          printf 'UNVALIDATED BUILD DIAGNOSTIC. DO NOT FLASH.\n' > "$dest/DO-NOT-FLASH.txt"
-          bash -n migration/incremental/build-s45d.sh 2>&1 | tee "$dest/summary/script-syntax.log"
-          bash migration/incremental/build-s45d.sh "$dest" 2>&1 | tee "$dest/build.log"
-      - name: Publish stability build diagnostics
+          bash -n migration/incremental/package-s45d-ak3.sh
+          bash migration/incremental/package-s45d-ak3.sh "$dest" 2>&1 | tee "$dest/summary/package.log"
+      - name: Upload direct flashable AK3 ZIP
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.ARTIFACT_ROOT }}/incremental-${{ github.run_id }}-${{ github.run_attempt }}/package/TabS4-Linux4.5-S45d-SM-T830-AK3.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+      - name: Publish package diagnostics
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: SM-T830-v45-S45d-build-${{ github.run_number }}-${{ github.run_attempt }}
+          name: SM-T830-v45-S45d-AK3-diagnostics-${{ github.run_number }}-${{ github.run_attempt }}
           path: ${{ env.ARTIFACT_ROOT }}/incremental-${{ github.run_id }}-${{ github.run_attempt }}/summary/
-          if-no-files-found: warn
-          compression-level: 6
-          retention-days: 7
+          if-no-files-found: error
+          retention-days: 30
