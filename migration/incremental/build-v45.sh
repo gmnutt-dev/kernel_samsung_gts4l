@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# B45a: compile the exact verified R45cz checkpoint, without replaying
+# B45b: compile the exact verified R45cz checkpoint, without replaying
 # the migration, tuning memory, changing source, or making a flashable image.
 set -euo pipefail
 dest="$(realpath "$1")"
@@ -11,7 +11,7 @@ finish() {
     local rc=$?
     set +e
     if [[ -f "$report/compile.log" ]]; then
-        grep -nE 'fatal error:|error:|undefined reference|multiple definition|No rule to make target|Error [0-9]+|internal compiler error|Error:|Killed' "$report/compile.log" > "$report/compiler-errors.txt" || true
+        grep -nE 'fatal error:|error:|undefined reference|multiple definition|No rule to make target|Error [0-9]+|internal compiler error|Error:|Killed|Cannot use CONFIG_' "$report/compile.log" > "$report/compiler-errors.txt" || true
     fi
     printf 'last_phase=%s\nexit_code=%s\n' "$phase" "$rc" >> "$report/result.txt"
     cat "$report/result.txt"
@@ -68,7 +68,7 @@ test -x "$TOOLCHAIN/bin/aarch64-linux-gnu-gcc"
 grep -q '6\.5\.0' "$report/toolchain.txt"
 export PATH="$TOOLCHAIN/bin:$PATH"
 export ARCH=arm64 CROSS_COMPILE="$cross"
-# Preserve the historical compiler and config. Do not suppress compiler errors.
+# Preserve the historical compiler; document the identical LTO adjustment.
 jobs="$(nproc)"
 if (( jobs > 24 )); then jobs=24; fi
 printf 'checkpoint=%s\ntree=%s\nvendor_parent=%s\nupstream_parent=%s\ndefconfig=%s\njobs=%s\nworkflow_head=%s\n' "$checkpoint" "$tree" "$base" "$upstream" "$defconfig" "$jobs" "$GITHUB_SHA" > "$report/manifest.txt"
@@ -95,10 +95,26 @@ git -C "$src" diff --name-status --no-renames "$upstream" "$checkpoint" -- > "$r
 # directories are removed. Persistent caches and the replay tree are untouched.
 rm -rf -- "$out" "$baseline_out"
 mkdir -p "$out" "$baseline_out"
+# Apply identical GCC compatibility settings to both generated configs.
+configure_gcc() {
+    local config_out="$1" label="$2"
+    cp "$config_out/.config" "$report/$label-raw.config"
+    bash "$src/scripts/config" --file "$config_out/.config" \
+        --disable LTO_CLANG --disable THINLTO --enable LTO_NONE
+    make -C "$src" O="$config_out" olddefconfig 2>&1 | tee "$report/$label-gcc-config.log"
+    grep -qx 'CONFIG_LTO_NONE=y' "$config_out/.config"
+    if grep -Eq '^CONFIG_(LTO|LTO_CLANG|THINLTO)=y$' "$config_out/.config"; then
+        echo "Unexpected LTO option enabled in GCC build: $label" >&2
+        return 1
+    fi
+    python3 "$src/scripts/diffconfig" "$report/$label-raw.config" "$config_out/.config" > "$report/$label-toolchain-adjustments.txt"
+}
+printf 'toolchain_config_policy=GCC-LTO_NONE\n' >> "$report/result.txt"
 phase=baseline-config
 git -C "$src" checkout --detach --force "$base"
 git -C "$src" clean -fdx
 make -C "$src" O="$baseline_out" "$defconfig" 2>&1 | tee "$report/baseline-config.log"
+configure_gcc "$baseline_out" vendor
 cp "$baseline_out/.config" "$report/vendor-generated.config"
 git -C "$src" checkout --detach --force "$checkpoint"
 git -C "$src" clean -fdx
@@ -106,6 +122,7 @@ test -z "$(git -C "$src" status --porcelain)"
 test "$(git -C "$src" write-tree)" = "$tree"
 phase=merged-config
 make -C "$src" O="$out" "$defconfig" 2>&1 | tee "$report/config.log"
+configure_gcc "$out" merged
 cp "$out/.config" "$report/kernel.config"
 make -s -C "$src" O="$out" kernelrelease > "$report/kernelrelease.txt" 2> "$report/kernelrelease.stderr"
 python3 "$src/scripts/diffconfig" "$report/vendor-generated.config" "$report/kernel.config" > "$report/config-diff.txt"
@@ -124,7 +141,7 @@ def read(path):
                 result[m[1]] = 'n'
     return result
 old, new = map(read, (p/'vendor-generated.config', p/'kernel.config'))
-critical = '''ARM64 ARCH_MSM8998 SEC_GTS4LWIFI_PROJECT MACH_GTS4LWIFI_XX COMPAT ANDROID_BINDER_IPC ANDROID_BINDERFS IKCONFIG IKCONFIG_PROC SWAP ZRAM PSI CGROUPS MEMCG MEMCG_SWAP CGROUP_BPF SCHEDTUNE QCOM_KGSL ARM_SMMU MSM_SMEM MSM_SMP2P SCSI_UFSHCD SCSI_UFS_QCOM MMC_SDHCI_MSM CFG80211 WLAN USB_DWC3 USB_DWC3_QCOM EXT4_FS F2FS_FS EXFAT_FS BUILD_ARM64_APPENDED_DTB_IMAGE IMG_GZ_DTB RANDOMIZE_BASE RELOCATABLE MODULES MODVERSIONS ZSWAP DIRECT_RECLAIM_FILE_PAGES_ONLY'''.split()
+critical = '''ARM64 ARCH_MSM8998 SEC_GTS4LWIFI_PROJECT MACH_GTS4LWIFI_XX COMPAT ANDROID_BINDER_IPC ANDROID_BINDERFS IKCONFIG IKCONFIG_PROC SWAP ZRAM PSI CGROUPS MEMCG MEMCG_SWAP CGROUP_BPF SCHEDTUNE QCOM_KGSL ARM_SMMU MSM_SMEM MSM_SMP2P SCSI_UFSHCD SCSI_UFS_QCOM MMC_SDHCI_MSM CFG80211 WLAN USB_DWC3 USB_DWC3_QCOM EXT4_FS F2FS_FS EXFAT_FS BUILD_ARM64_APPENDED_DTB_IMAGE IMG_GZ_DTB RANDOMIZE_BASE RELOCATABLE MODULES MODVERSIONS ZSWAP DIRECT_RECLAIM_FILE_PAGES_ONLY LTO LTO_CLANG LTO_NONE THINLTO'''.split()
 changes = []
 rows = ['symbol\tvendor\tmerged\tstatus']
 for name in critical:
