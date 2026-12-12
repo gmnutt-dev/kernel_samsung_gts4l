@@ -41,7 +41,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: SM-T830-v45-R45ba-resolution-${{ github.run_number }}-${{ github.run_attempt }}
+          name: SM-T830-v45-R45bb-resolution-${{ github.run_number }}-${{ github.run_attempt }}
           path: ${{ env.ARTIFACT_ROOT }}/incremental-${{ github.run_id }}-${{ github.run_attempt }}/summary/
           if-no-files-found: warn
           compression-level: 6
