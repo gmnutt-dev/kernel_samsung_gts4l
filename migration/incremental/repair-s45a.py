@@ -1,0 +1,19 @@
+import pathlib, hashlib, sys
+root = pathlib.Path(sys.argv[1])
+plan = [["drivers/devfreq/governor_cpufreq.c","97c200b18ae24ba665c44ca4c74243e6e3155fd3","da68cb666bcc9b5e65a00932182fff1432d439b4",[["unsigned int *freq_table = df->profile->freq_table;","unsigned long *freq_table = df->profile->freq_table;"]]],["drivers/gpu/msm/kgsl_pwrscale.h","184bfd1a2692639c81ea78778f1d966a1f3f3073","2f947b0a406319ec5c6c16bab2c6a6a9dc16c9a0",[["unsigned int freq_table[KGSL_MAX_PWRLEVELS];","unsigned long freq_table[KGSL_MAX_PWRLEVELS];"]]],["include/linux/mmc/host.h","73d47deb4bf6f97057dcb2e0628bdd1f0466fecc","2c67c8eb5f77f060fbe03a30100b9474c88d10c7",[["u32\t\t*freq_table;","unsigned long\t*freq_table;"]]],["drivers/mmc/core/core.c","71f81598bb44b69ada68c9aecc2ee5a9bcdf2c0a","bf2abd833f05abe07b441748a713cee796f3fb70",[["memcpy(clk_scaling->freq_table,\n\t\t\t\tclk_scaling->pltfm_freq_table,\n\t\t\t\t(clk_scaling->pltfm_freq_table_sz *\n\t\t\t\tsizeof(*(clk_scaling->pltfm_freq_table))));","for (i = 0; i < clk_scaling->pltfm_freq_table_sz; i++)\n\t\t\t\tclk_scaling->freq_table[i] =\n\t\t\t\t\tclk_scaling->pltfm_freq_table[i];"],["frequency table overshot possible freq (%d)","frequency table overshot possible freq (%lu)"],["%s: freq[%d] = %u","%s: freq[%d] = %lu"]]],["sound/soc/codecs/dbmdx/dbmdx.c","183956dfda23d0741df96cfd683e4af1d7678a65","7412f7539c6f7ffdf0a71a953a0d01732cd5fc4b",[["static int dbmdx_external_amodel_put(const unsigned int __user *bytes,","static int dbmdx_external_amodel_put(struct snd_kcontrol *kcontrol,\n\t\t\t\t const unsigned int __user *bytes,"]]],["sound/soc/msm/qdsp6v2/msm-pcm-routing-v2.c","1ce3955ec5c811053531e6aca198ffd095931f61","c173957a9b7ccda39e828a83dfd5680e799c51fe",[["static int msm_routing_be_dai_name_table_tlv_get(unsigned int __user *bytes,","static int msm_routing_be_dai_name_table_tlv_get(struct snd_kcontrol *kcontrol,\n\t\t\t\t\t\t unsigned int __user *bytes,"]]],["fs/erofs/xattr.c","745311bd88c5385c82458f1dc3dfe8ba4b85a0b0","327f71bd8e291f298d0d0afa7b5a5b9cf512e712",[["static size_t erofs_xattr_generic_list(const struct xattr_handler *handler,\n\tstruct dentry *dentry, char *list, size_t list_size,\n\tconst char *name, size_t name_len)\n{\n\tstruct erofs_sb_info *sbi = EROFS_SB(dentry->d_sb);\n\tint type = handler->flags;\n\tint total_len, prefix_len;\n\tconst char *prefix;\n\n\tprefix_len = erofs_xattr_get_prefix(sbi, type, &prefix);\n\tif (prefix_len < 0)\n\t\treturn prefix_len;\n\n\ttotal_len = prefix_len + name_len + 1;\n\tif (list && total_len <= list_size) {\n\t\tmemcpy(list, prefix, prefix_len);\n\t\tmemcpy(list + prefix_len, name, name_len);\n\t\tlist[prefix_len + name_len] = '\\0';\n\t}\n\treturn total_len;\n}\n\n","static bool erofs_xattr_user_list(struct dentry *dentry)\n{\n\tconst char *prefix;\n\n\treturn erofs_xattr_get_prefix(EROFS_SB(dentry->d_sb),\n\t\tEROFS_XATTR_INDEX_USER, &prefix) >= 0;\n}\n\nstatic bool erofs_xattr_trusted_list(struct dentry *dentry)\n{\n\tconst char *prefix;\n\n\treturn erofs_xattr_get_prefix(EROFS_SB(dentry->d_sb),\n\t\tEROFS_XATTR_INDEX_TRUSTED, &prefix) >= 0;\n}\n\n"],[".flags\t= EROFS_XATTR_INDEX_USER,\n\t.list\t= erofs_xattr_generic_list,",".flags\t= EROFS_XATTR_INDEX_USER,\n\t.list\t= erofs_xattr_user_list,"],[".flags\t= EROFS_XATTR_INDEX_TRUSTED,\n\t.list\t= erofs_xattr_generic_list,",".flags\t= EROFS_XATTR_INDEX_TRUSTED,\n\t.list\t= erofs_xattr_trusted_list,"]]]]
+def blob(data):
+    return hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()
+updates={}
+for name,before,after,edits in plan:
+    p=root/name
+    data=p.read_bytes()
+    assert blob(data)==before, name
+    for a,b in edits:
+        a,b=a.encode(),b.encode()
+        assert data.count(a)==1,(name,a)
+        data=data.replace(a,b)
+    assert blob(data)==after,name
+    updates[p]=data
+for p,data in updates.items():
+    p.write_bytes(data)
+    print('S45a repaired',p.relative_to(root),blob(data))

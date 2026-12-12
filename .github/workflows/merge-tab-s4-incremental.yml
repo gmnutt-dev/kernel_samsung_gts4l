@@ -26,7 +26,7 @@ jobs:
           fetch-depth: 1
           sparse-checkout: migration/incremental
           persist-credentials: false
-      - name: Preserve successful B45i checkpoint and collect warning evidence
+      - name: Build S45a runtime-sensitive repairs from persistent B45i
         shell: bash
         run: |
           set -euo pipefail
@@ -35,13 +35,13 @@ jobs:
           mkdir -p "$dest/summary"
           test "$(findmnt -n -o FSTYPE -T "$dest")" = tmpfs
           printf 'UNVALIDATED BUILD DIAGNOSTIC. DO NOT FLASH.\n' > "$dest/DO-NOT-FLASH.txt"
-          bash -n migration/incremental/preserve-v45-b45i.sh 2>&1 | tee "$dest/summary/script-syntax.log"
-          bash migration/incremental/preserve-v45-b45i.sh "$dest" 2>&1 | tee "$dest/build.log"
-      - name: Publish checkpoint and warning evidence
+          bash -n migration/incremental/build-s45a.sh 2>&1 | tee "$dest/summary/script-syntax.log"
+          bash migration/incremental/build-s45a.sh "$dest" 2>&1 | tee "$dest/build.log"
+      - name: Publish stability build diagnostics
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: SM-T830-v45-P45a-checkpoint-${{ github.run_number }}-${{ github.run_attempt }}
+          name: SM-T830-v45-S45a-build-${{ github.run_number }}-${{ github.run_attempt }}
           path: ${{ env.ARTIFACT_ROOT }}/incremental-${{ github.run_id }}-${{ github.run_attempt }}/summary/
           if-no-files-found: warn
           compression-level: 6
