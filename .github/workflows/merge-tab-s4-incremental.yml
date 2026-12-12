@@ -26,7 +26,7 @@ jobs:
           fetch-depth: 1
           sparse-checkout: migration/incremental
           persist-credentials: false
-      - name: Replay 4.5 merge and stage verified resolutions
+      - name: Replay 4.5, audit upstream identity and persist source checkpoint
         shell: bash
         run: |
           set -euo pipefail
@@ -41,7 +41,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: SM-T830-v45-R45cz-resolution-${{ github.run_number }}-${{ github.run_attempt }}
+          name: SM-T830-v45-R45da-identity-${{ github.run_number }}-${{ github.run_attempt }}
           path: ${{ env.ARTIFACT_ROOT }}/incremental-${{ github.run_id }}-${{ github.run_attempt }}/summary/
           if-no-files-found: warn
           compression-level: 6

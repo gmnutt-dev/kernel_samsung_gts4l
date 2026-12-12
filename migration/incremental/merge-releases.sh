@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Compare cumulative upstream release deltas from the same Samsung baseline.
-# Audit only: no compilation, no auto-resolution, no source commits or push.
+# Reconcile and audit source, then persist a local checkpoint. No compilation or remote source push.
 set -euo pipefail
 dest="$(realpath "$1")"
 trap 'rc=$?; printf "exit_code=%s\n" "$rc" > "$dest/result.txt"; exit "$rc"' EXIT
@@ -85,7 +85,7 @@ for i in "${!tags[@]}"; do
 done
 cd "$work"
 {
-    printf 'samsung_base=%s\nworkflow_head=%s\nmode=R45cz-duplicate-reconciliation\n' "$base" "$GITHUB_SHA"
+    printf 'samsung_base=%s\nworkflow_head=%s\nmode=R45da-upstream-identity\n' "$base" "$GITHUB_SHA"
     for i in "${!tags[@]}"; do printf '%s=%s\n' "${tags[$i]}" "${revs[$i]}"; done
 } > "$publish/manifest.txt"
 # R45a: replay the exact cumulative v4.5 merge and stage only proven
@@ -219,7 +219,66 @@ git diff --cached --binary --full-index > "$stage/staged-diff.patch"
 git diff --cc > "$stage/conflict-diff.txt"
 git status --porcelain=v1 > "$stage/status.txt"
 printf 'remaining=%s\nfull_diagnostics=%s\n' "$(wc -l < "$report/conflicts-remaining.txt")" "$stage" >> "$report/result.txt"
-# Preserve the staged resolution and unresolved merge on the runner. No
-# compilation or push until the remaining conflicts have been reviewed.
-echo "R45cz staged and partial resolutions retained in $work"
+# Persist the exact reconciled tree. This is an unbuilt source checkpoint,
+# not a release kernel, and no remote kernel branch is changed.
+test ! -s "$report/unmerged-index.txt"
+test ! -s "$report/conflicts-remaining.txt"
+test "$(git rev-parse HEAD)" = "$base"
+git diff --no-ext-diff --quiet --
+tree="$(git write-tree)"
+upstream45="$(git rev-parse refs/remotes/upstream/v4.5^{commit})"
+upstream46="$(git rev-parse refs/remotes/upstream/v4.6^{commit})"
+test "$upstream45" = b562e44f507e863c6792946e4e1b1449fbbac85d
+test "$upstream46" = 2dcd0af568b0cf583645c8a317dd12e344b1c72a
+python3 "$GITHUB_WORKSPACE/migration/incremental/audit-upstream-identity.py" "$report" "$tree" "$upstream45" "$upstream46"
+
+# Pin the date and message to make the identical tree reproducible across
+# replay runs. The real upstream release is a parent, not a synthetic tag.
+date="$(git show -s --format=%cI "$base")"
+checkpoint="$(
+    printf 'SM-T830: reconciled Linux 4.5 source checkpoint (R45cz)\n\nReconciliation tooling: 7553bb9790b315668175839f22617b6416ad5d43\nUnbuilt and untested source.\n' |
+        GIT_AUTHOR_DATE="$date" GIT_COMMITTER_DATE="$date" git commit-tree "$tree" -p "$base" -p "$upstream45"
+)"
+test "$(git rev-parse "$checkpoint^{tree}")" = "$tree"
+test "$(git rev-parse "$checkpoint^1")" = "$base"
+test "$(git rev-parse "$checkpoint^2")" = "$upstream45"
+git merge-base --is-ancestor "$upstream45" "$checkpoint"
+checkpoint_ref=refs/heads/reconciled/v4.5-r45cz
+if existing="$(git rev-parse --verify "$checkpoint_ref" 2>/dev/null)"; then
+    test "$existing" = "$checkpoint"
+else
+    git update-ref "$checkpoint_ref" "$checkpoint" ""
+fi
+
+# The work tree lives on tmpfs; preserve the actual Git objects on disk.
+# Do not depend on a RAM work tree, artifact expiry, or network availability.
+checkpoint_repo="$cache_root/reconciled-releases.git"
+exec 10>"$cache_root/reconciled-releases.lock"
+flock 10
+if [[ ! -e "$checkpoint_repo" ]]; then git init --bare "$checkpoint_repo"; fi
+test "$(git -C "$checkpoint_repo" rev-parse --is-bare-repository)" = true
+case "$(findmnt -n -o FSTYPE -T "$checkpoint_repo")" in
+    ""|tmpfs|ramfs|devtmpfs) echo "Persistent checkpoint storage required" >&2; exit 1;;
+esac
+if existing="$(git -C "$checkpoint_repo" rev-parse --verify "$checkpoint_ref" 2>/dev/null)"; then
+    test "$existing" = "$checkpoint"
+else
+    git -C "$checkpoint_repo" fetch --no-tags --update-shallow "$work" "$checkpoint_ref:$checkpoint_ref"
+fi
+git -C "$checkpoint_repo" fsck --connectivity-only --no-dangling "$checkpoint"
+test "$(git -C "$checkpoint_repo" rev-parse "$checkpoint_ref^{tree}")" = "$tree"
+test "$(git -C "$checkpoint_repo" rev-parse "$checkpoint_ref^1")" = "$base"
+test "$(git -C "$checkpoint_repo" rev-parse "$checkpoint_ref^2")" = "$upstream45"
+git -C "$checkpoint_repo" merge-base --is-ancestor "$upstream45" "$checkpoint"
+flock -u 10
+exec 10>&-
+{
+    printf 'reconciled_commit=%s\nreconciled_tree=%s\n' "$checkpoint" "$tree"
+    printf 'reconciled_ref=%s\nreconciled_parent_vendor=%s\nreconciled_parent_upstream=%s\n' "$checkpoint_ref" "$base" "$upstream45"
+    printf 'next_release_base=%s\nnext_release_target=%s\npersistent_checkpoint_verified=1\n' "$upstream45" "$upstream46"
+    printf 'source_status=unbuilt-untested\n'
+} > "$report/reconciled-checkpoint.txt"
+cat "$report/reconciled-checkpoint.txt" >> "$publish/manifest.txt"
+cat "$report/reconciled-checkpoint.txt" >> "$report/result.txt"
 cat "$report/result.txt"
+
