@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# B45h: reproduce prior repairs and use native backported WireGuard IPv6 lookup.
+# B45i: reproduce prior repairs and retain shared vendor Unix SCM implementation.
 # No replay, memory tuning, persistent checkpoint change or flashable image.
 set -euo pipefail
 dest="$(realpath "$1")"
@@ -149,6 +149,7 @@ paths=(
   include/linux/usb/gadget.h drivers/usb/dwc3/Makefile drivers/usb/dwc3/Kconfig
   drivers/usb/dwc3/dwc3-qcom.c drivers/usb/dwc3/dwc3-msm.c
   include/linux/arm-smccc.h net/unix/scm.h drivers/base/dma-mapping.c
+  net/unix/scm.c net/unix/Makefile net/unix/Kconfig
   drivers/iommu/dma-mapping-fast.c net/core/skbuff.c include/linux/skbuff.h
   drivers/acpi/acpi_apd.c include/linux/clk-provider.h
   net/bluetooth/l2cap_core.c include/net/bluetooth/hci_core.h
@@ -410,6 +411,45 @@ test -z "$(git -C "$src" status --porcelain)"
 test "$(git -C "$src" rev-parse HEAD^^^^^)" = "$checkpoint"
 printf 'semantic_h_candidate=%s\nsemantic_h_tree=%s\n' "$semantic_h" "$semantic_h_tree" >> "$report/manifest.txt"
 printf 'semantic_h_repair_files=1\n' >> "$report/result.txt"
+
+phase=semantic-repair-b45i
+python3 - "$src" <<'PY'
+import pathlib, hashlib, sys
+root = pathlib.Path(sys.argv[1])
+def blob(data):
+    return hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()
+p = root/'net/unix/af_unix.c'
+raw = p.read_bytes()
+assert blob(raw) == '53704958459f36235713746b453c96682d383780'
+scm = (root/'net/unix/scm.c').read_bytes()
+print('B45i SCM implementation blob:', blob(scm))
+assert blob(scm) == 'cd6b8efc131d847beafcebc10f5c7a5553f4bcea', 'SCM implementation differs from inspected Samsung parent'
+for symbol in (b'unix_detach_fds', b'unix_destruct_scm', b'unix_attach_fds'):
+    assert b'EXPORT_SYMBOL('+symbol+b');' in scm
+assert b'READ_ONCE(user->unix_inflight)' in scm
+lines = raw.splitlines(keepends=True)
+assert lines[1569].startswith(b'void unix_detach_fds(')
+assert lines[1639].startswith(b'static int unix_scm_to_skb(')
+fixed = b''.join(lines[:1569]+lines[1639:])
+assert blob(fixed) == '0fd63e10a030c53139e95f4aaa38bc6f95dbc98c'
+assert fixed.count(b'unix_attach_fds(')==1
+assert fixed.count(b'unix_detach_fds(')==2
+assert fixed.count(b'unix_destruct_scm')==1
+assert b'too_many_unix_fds' not in fixed and b'MAX_RECURSION_LEVEL' not in fixed
+p.write_bytes(fixed)
+print('B45i removed redundant Unix SCM implementation:', blob(fixed))
+PY
+git -C "$src" diff --check
+test "$(git -C "$src" diff --name-only)" = net/unix/af_unix.c
+git -C "$src" diff --binary > "$report/B45i-semantic.patch"
+git -C "$src" add -- net/unix/af_unix.c
+semantic_i_tree=$(git -C "$src" write-tree)
+semantic_i=$(printf 'B45i: retain shared vendor Unix SCM implementation\n' | git -C "$src" -c user.name='Kernel integration diagnostic' -c user.email='kernel-integration@localhost' commit-tree "$semantic_i_tree" -p "$semantic_h")
+git -C "$src" checkout --detach --force "$semantic_i"
+test -z "$(git -C "$src" status --porcelain)"
+test "$(git -C "$src" rev-parse HEAD^^^^^^)" = "$checkpoint"
+printf 'semantic_i_candidate=%s\nsemantic_i_tree=%s\n' "$semantic_i" "$semantic_i_tree" >> "$report/manifest.txt"
+printf 'semantic_i_repair_files=1\n' >> "$report/result.txt"
 
 phase=merged-config
 make -C "$src" O="$out" "$defconfig" 2>&1 | tee "$report/config.log"
