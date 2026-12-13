@@ -26,19 +26,19 @@ jobs:
           fetch-depth: 1
           sparse-checkout: migration/incremental
           persist-credentials: false
-      - name: Compare actual flashed image hashes with preserved build outputs
+      - name: Build S45f diagnostic-only S45c kernel
         shell: bash
         run: |
           set -euo pipefail
           dest="$ARTIFACT_ROOT/incremental-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           mkdir -p "$dest/summary"
-          bash -n migration/incremental/audit-s45c-boot-payloads.sh
-          bash migration/incremental/audit-s45c-boot-payloads.sh "$dest/summary" 2>&1 | tee "$dest/summary/audit.log"
-      - name: Publish read-only boot payload comparison
+          bash -n migration/incremental/build-s45f.sh
+          bash migration/incremental/build-s45f.sh "$dest" 2>&1 | tee "$dest/summary/build.log"
+      - name: Publish S45f build diagnostics
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: SM-T830-v45-I45b-boot-payload-audit-${{ github.run_number }}-${{ github.run_attempt }}
+          name: SM-T830-v45-S45f-build-${{ github.run_number }}-${{ github.run_attempt }}
           path: ${{ env.ARTIFACT_ROOT }}/incremental-${{ github.run_id }}-${{ github.run_attempt }}/summary/
           if-no-files-found: error
           retention-days: 30
