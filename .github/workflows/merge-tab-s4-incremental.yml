@@ -26,19 +26,26 @@ jobs:
           fetch-depth: 1
           sparse-checkout: migration/incremental
           persist-credentials: false
-      - name: Build S45e non-file compound-tail compatibility candidate
+      - name: Package verified S45e flash payloads
         shell: bash
         run: |
           set -euo pipefail
           dest="$ARTIFACT_ROOT/incremental-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           mkdir -p "$dest/summary"
-          bash -n migration/incremental/build-s45e.sh
-          bash migration/incremental/build-s45e.sh "$dest" 2>&1 | tee "$dest/summary/build.log"
-      - name: Publish build diagnostics
+          bash -n migration/incremental/package-s45e-ak3.sh
+          bash migration/incremental/package-s45e-ak3.sh "$dest" 2>&1 | tee "$dest/summary/package.log"
+      - name: Upload direct flashable AK3 ZIP
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.ARTIFACT_ROOT }}/incremental-${{ github.run_id }}-${{ github.run_attempt }}/package/TabS4-Linux4.5-S45e-SM-T830-AK3.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+      - name: Publish package diagnostics
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: SM-T830-v45-S45e-build-${{ github.run_number }}-${{ github.run_attempt }}
+          name: SM-T830-v45-S45e-AK3-diagnostics-${{ github.run_number }}-${{ github.run_attempt }}
           path: ${{ env.ARTIFACT_ROOT }}/incremental-${{ github.run_id }}-${{ github.run_attempt }}/summary/
           if-no-files-found: error
           retention-days: 30
